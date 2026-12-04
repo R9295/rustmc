@@ -75,7 +75,7 @@ select_integration_bitcode() {
   : > "$output"
   for bc in "${search_dir}/${stem}"-*.bc; do
     [ -f "$bc" ] || continue
-    if llvm-nm-21 "$bc" 2>/dev/null | grep -q " T main$"; then
+    if "llvm-nm-${LLVM_VERSION:-23}" "$bc" 2>/dev/null | grep -q " T main$"; then
       echo "$bc" > "$output"
       return 0
     fi
@@ -87,9 +87,9 @@ select_integration_bitcode() {
 # Args: input_list output_bc
 link_and_disassemble() {
   local input_list="$1" output_bc="$2"
-  llvm-link-21 --internalize --override="${OVERRIDE_LL}" \
+  "llvm-link-${LLVM_VERSION:-23}" --internalize --override="${OVERRIDE_LL}" \
     -o "$output_bc" "@${input_list}"
-  llvm-dis-21 -o "${output_bc%.bc}.ll" "$output_bc"
+  "llvm-dis-${LLVM_VERSION:-23}" -o "${output_bc%.bc}.ll" "$output_bc"
 }
 
 # Summarize verification results from a trace directory into a summary file.

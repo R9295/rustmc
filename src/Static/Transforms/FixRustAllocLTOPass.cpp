@@ -19,6 +19,7 @@
 #include "FixRustAllocLTOPass.hpp"
 
 #include "../../Error.hpp"
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -270,27 +271,31 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 	 * DEFAULT_MIN_STACK_SIZE + 1 (the sentinel format) makes the code
 	 * return the default immediately without touching env vars. */
 	{
-		llvm::Regex minRe("^_ZN3std6thread7Builder16spawn_unchecked_.*3MIN");
+		std::vector<GlobalVariable *> minGlobals;
 		for (auto &GV : M.globals()) {
-			if (!minRe.match(GV.getName()))
-				continue;
+			auto demangled = llvm::demangle(GV.getName().str());
+			if (demangled.find("std::thread::") != std::string::npos &&
+			    demangled.find("spawn_unchecked") != std::string::npos &&
+			    demangled.find("::MIN") != std::string::npos)
+				minGlobals.push_back(&GV);
+		}
+		for (auto *GV : minGlobals) {
 			/* DEFAULT_MIN_STACK_SIZE on Linux = 2 MiB; sentinel = amt + 1 */
 			constexpr uint64_t sentinel = 2 * 1024 * 1024 + 1;
 			auto *i64Ty = Type::getInt64Ty(M.getContext());
 			auto *initVal = ConstantInt::get(i64Ty, sentinel);
 
-			/* The global is typed as <{ [8 x i8] }> (packed struct from
+			/* The global is typed as <{ [8 x i8] }> or [8 x i8] (from
 			 * AtomicUsize). Create a new i64 global, RAUW, and erase the
 			 * old one so the interpreter handles loads as scalar i64. */
 			auto *newGV = new GlobalVariable(
-				M, i64Ty, false, GV.getLinkage(), initVal,
-				GV.getName() + ".fixed");
-			newGV->setAlignment(GV.getAlign());
-			GV.replaceAllUsesWith(newGV);
-			newGV->takeName(&GV);
-			GV.eraseFromParent();
+				M, i64Ty, false, GV->getLinkage(), initVal,
+				GV->getName() + ".fixed");
+			newGV->setAlignment(GV->getAlign());
+			GV->replaceAllUsesWith(newGV);
+			newGV->takeName(GV);
+			GV->eraseFromParent();
 			modified = true;
-			break; /* iterator invalidated */
 		}
 	}
 
@@ -301,48 +306,37 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 	 * Setting the DLSYM global to null (0) makes the code skip the
 	 * dlsym call and use the default minimum stack size (16384). */
 	{
-		llvm::Regex dlsymRe("^_ZN3std3sys3pal4unix6thread14min_stack_size5DLSYM");
 		for (auto &GV : M.globals()) {
-			if (!dlsymRe.match(GV.getName()))
+			auto demangled = llvm::demangle(GV.getName().str());
+			if (demangled.find("min_stack_size::DLSYM") == std::string::npos)
 				continue;
-			auto *ptrTy = GV.getValueType();
-			auto *nullVal = ConstantPointerNull::get(
-				cast<PointerType>(ptrTy));
+			auto *ptrTy = dyn_cast<PointerType>(GV.getValueType());
+			if (!ptrTy)
+				continue;
+			auto *nullVal = ConstantPointerNull::get(ptrTy);
 			GV.setInitializer(nullVal);
 			modified = true;
-			break;
 		}
 	}
 
-	/* Make register_dtor a no-op. The standard library registers TLS
-	 * destructors via __cxa_thread_atexit_impl, but GenMC's atexit
-	 * override doesn't pass the data argument, causing an arg count
-	 * mismatch.  TLS cleanup is not needed for model checking. */
+	/* Make TLS destructor registration and guard key enablement no-ops.
+	 * The standard library registers TLS destructors via
+	 * __cxa_thread_atexit_impl and/or pthread_key_create/pthread_setspecific.
+	 * GenMC does not override POSIX TLS keys and its atexit override doesn't
+	 * forward the data pointer; thread-exit TLS cleanup is not needed for
+	 * model checking. */
 	{
-		llvm::Regex dtorRe("^_ZN3std3sys3pal4unix17thread_local_dtor13register_dtor");
 		for (auto &F : M) {
-			if (!dtorRe.match(F.getName()) || F.isDeclaration())
+			if (F.isDeclaration() || !F.getReturnType()->isVoidTy())
 				continue;
-			F.deleteBody();
-			auto *BB = BasicBlock::Create(M.getContext(), "entry", &F);
-			ReturnInst::Create(M.getContext(), BB);
-			modified = true;
-		}
-	}
-
-	/* Make the thread-local destructor guard a no-op. On glibc,
-	 * std::sys::thread_local::guard::key::enable installs a thread-exit
-	 * TLS-destructor callback via pthread_key_create/pthread_setspecific
-	 * (see destructors/list.rs). GenMC does not override the POSIX TLS-key
-	 * API, so those calls would FFI into real glibc with GenMC-abstract
-	 * pointers and segfault. As with register_dtor above, thread-exit TLS
-	 * cleanup is not needed for model checking, so the guard is elided
-	 * (returns void). This must run before linking so the now-unreferenced
-	 * pthread_key_create/setspecific/key_delete declarations stay dead. */
-	{
-		llvm::Regex guardRe("^_ZN3std3sys12thread_local5guard3key6enable");
-		for (auto &F : M) {
-			if (!guardRe.match(F.getName()) || F.isDeclaration())
+			auto demangled = llvm::demangle(F.getName().str());
+			bool isTlsDtorReg =
+				demangled.find("thread_local_dtor::register_dtor") != std::string::npos ||
+				demangled.find("thread_local::destructors::linux_like::register") != std::string::npos ||
+				demangled.find("thread_local::destructors::list::register") != std::string::npos ||
+				(demangled.find("thread_local::guard::key::enable") != std::string::npos &&
+				 demangled.find("enable::run") == std::string::npos);
+			if (!isTlsDtorReg)
 				continue;
 			F.deleteBody();
 			auto *BB = BasicBlock::Create(M.getContext(), "entry", &F);

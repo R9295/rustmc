@@ -143,23 +143,84 @@ entry:
   ret i32 0
 }
 
-; Function Attrs: alwaysinline nobuiltin nounwind uwtable
-declare void @free(ptr noundef) #2
+; POSIX TLS key stubs (used by rustc's thread-exit TLS destructor guard on glibc).
+@__genmc_next_pthread_key = global i32 1, align 4
+
+define dso_local i32 @pthread_key_create(ptr noundef %key, ptr noundef %dtor) #5 {
+entry:
+  %k = atomicrmw add ptr @__genmc_next_pthread_key, i32 1 monotonic, align 4
+  store i32 %k, ptr %key, align 4
+  ret i32 0
+}
+
+define dso_local i32 @pthread_key_delete(i32 noundef %key) #5 {
+entry:
+  ret i32 0
+}
+
+define dso_local i32 @pthread_setspecific(i32 noundef %key, ptr noundef %val) #5 {
+entry:
+  ret i32 0
+}
+
+define dso_local ptr @pthread_getspecific(i32 noundef %key) #5 {
+entry:
+  ret ptr null
+}
+
+; Forward direct libc allocator calls (e.g. from precompiled libstd inlining
+; System::alloc) to GenMC's modelled heap primitives so they never fall through
+; to native glibc via libffi.
+define dso_local void @free(ptr noundef %p) #2 {
+entry:
+  call void @__VERIFIER_free(ptr noundef %p) #5
+  ret void
+}
 
 ; Function Attrs: nounwind
 declare void @__VERIFIER_free(ptr noundef) #1
 
-; Function Attrs: alwaysinline nobuiltin nounwind allocsize(0) uwtable
-declare ptr @malloc(i64 noundef) #3
+define dso_local ptr @malloc(i64 noundef %size) #3 {
+entry:
+  %is_zero = icmp eq i64 %size, 0
+  %alloc_size = select i1 %is_zero, i64 1, i64 %size
+  %ptr = call ptr @__VERIFIER_malloc(i64 noundef %alloc_size) #5
+  ret ptr %ptr
+}
 
 ; Function Attrs: nounwind
 declare ptr @__VERIFIER_malloc(i64 noundef) #1
 
-; Function Attrs: alwaysinline nobuiltin nounwind allocsize(1) uwtable
-declare ptr @aligned_alloc(i64 noundef, i64 noundef) #4
+define dso_local ptr @aligned_alloc(i64 noundef %align, i64 noundef %size) #4 {
+entry:
+  %ptr = call ptr @__VERIFIER_malloc_aligned(i64 noundef %align, i64 noundef %size) #5
+  ret ptr %ptr
+}
 
 ; Function Attrs: nounwind
 declare ptr @__VERIFIER_malloc_aligned(i64 noundef, i64 noundef) #1
+
+define dso_local ptr @calloc(i64 noundef %nmemb, i64 noundef %size) #5 {
+entry:
+  %total = mul i64 %nmemb, %size
+  %is_zero = icmp eq i64 %total, 0
+  %alloc_size = select i1 %is_zero, i64 1, i64 %total
+  %ptr = call ptr @__rust_alloc_zeroed(i64 noundef %alloc_size, i64 noundef 16) #5
+  ret ptr %ptr
+}
+
+define dso_local i32 @posix_memalign(ptr noundef %memptr, i64 noundef %align, i64 noundef %size) #5 {
+entry:
+  %is_zero = icmp eq i64 %size, 0
+  %nz_size = select i1 %is_zero, i64 %align, i64 %size
+  %am1 = sub i64 %align, 1
+  %sum = add i64 %nz_size, %am1
+  %mask = xor i64 %am1, -1
+  %rounded = and i64 %sum, %mask
+  %ptr = call ptr @__VERIFIER_malloc_aligned(i64 noundef %align, i64 noundef %rounded) #5
+  store ptr %ptr, ptr %memptr, align 8
+  ret i32 0
+}
 
 ; Function Attrs: alwaysinline nounwind uwtable
 define dso_local i32 @__cxa_thread_atexit_impl(ptr noundef %func, ptr noundef %ptr, ptr noundef %ptr2) #0 {

@@ -60,24 +60,26 @@ static auto findLangStartUserMain(const Module &mod) -> const Function *
 	if (!mainFn || mainFn->isDeclaration())
 		return nullptr;
 
-	Regex langStartRe("^_ZN3std2rt10lang_start|^_RNvNtCs.*3std2rt10lang_start");
 	for (auto &BB : *mainFn) {
 		for (auto &I : BB) {
 			auto *call = dyn_cast<CallInst>(&I);
 			if (!call)
 				continue;
 			auto *callee = call->getCalledFunction();
-			if (!callee || !langStartRe.match(callee->getName()))
+			if (!callee)
+				continue;
+			auto demangled = llvm::demangle(callee->getName().str());
+			if (demangled.find("std::rt::lang_start") == std::string::npos)
 				continue;
 			if (call->arg_size() < 1)
 				continue;
-			return dyn_cast<Function>(call->getArgOperand(0));
+			return dyn_cast<Function>(call->getArgOperand(0)->stripPointerCasts());
 		}
 	}
 	return nullptr;
 }
 
-static auto findTestMainStaticArg(const Function *userMain) -> const GlobalVariable *
+static auto findTestMainArg(const Function *userMain) -> const Value *
 {
 	if (!userMain || userMain->isDeclaration())
 		return nullptr;
@@ -91,13 +93,12 @@ static auto findTestMainStaticArg(const Function *userMain) -> const GlobalVaria
 			if (!callee)
 				continue;
 			auto demangled = llvm::demangle(callee->getName().str());
-			if (demangled.find("test_main_static") == std::string::npos)
+			if (demangled.find("test_main_static") == std::string::npos &&
+			    demangled.find("test_main_env_args") == std::string::npos)
 				continue;
 			if (call->arg_size() < 1)
 				continue;
-			auto *arg = call->getArgOperand(0)->stripPointerCasts();
-			if (auto *gv = dyn_cast<GlobalVariable>(arg))
-				return gv;
+			return call->getArgOperand(0)->stripPointerCasts();
 		}
 	}
 	return nullptr;
@@ -149,8 +150,8 @@ static auto discoverViaTestHarness(const Module &mod) -> std::vector<RustTestInf
 	std::vector<RustTestInfo> results;
 
 	auto *userMain = findLangStartUserMain(mod);
-	auto *testsGV = findTestMainStaticArg(userMain);
-	if (!testsGV || !testsGV->hasInitializer())
+	auto *testsArg = findTestMainArg(userMain);
+	if (!testsArg)
 		return results;
 
 	std::set<std::string> seen;
@@ -167,16 +168,36 @@ static auto discoverViaTestHarness(const Module &mod) -> std::vector<RustTestInf
 		results.push_back({name, llvm::demangle(name)});
 	};
 
-	/* The test array is normally an aggregate of pointers to TestDescAndFn
-	 * globals — walk each entry and extract its test function pointer. With
-	 * exactly one #[test], rustc collapses the [1 x &TestDescAndFn] array to a
-	 * bare pointer to the single descriptor, so handle that shape too. */
-	auto *arr = testsGV->getInitializer();
-	if (auto *arrStruct = dyn_cast<ConstantAggregate>(arr)) {
-		for (unsigned i = 0; i < arrStruct->getNumOperands(); ++i)
-			addEntry(arrStruct->getOperand(i)->stripPointerCasts());
-	} else {
-		addEntry(arr->stripPointerCasts());
+	if (auto *testsGV = dyn_cast<GlobalVariable>(testsArg)) {
+		if (!testsGV->hasInitializer())
+			return results;
+		/* The test array is normally an aggregate of pointers to TestDescAndFn
+		 * globals — walk each entry and extract its test function pointer. With
+		 * exactly one #[test], rustc collapses the [1 x &TestDescAndFn] array to a
+		 * bare pointer to the single descriptor, so handle that shape too. */
+		auto *arr = testsGV->getInitializer();
+		if (auto *arrStruct = dyn_cast<ConstantAggregate>(arr)) {
+			for (unsigned i = 0; i < arrStruct->getNumOperands(); ++i)
+				addEntry(arrStruct->getOperand(i)->stripPointerCasts());
+		} else {
+			addEntry(arr->stripPointerCasts());
+		}
+	} else if (auto *testsAlloca = dyn_cast<AllocaInst>(testsArg)) {
+		/* Newer rustc builds the [&TestDescAndFn; N] slice on the stack in userMain
+		 * and stores each descriptor pointer via GEP into the alloca before calling
+		 * test::test_main_env_args_abort. */
+		for (auto &BB : *userMain) {
+			for (auto &I : BB) {
+				auto *store = dyn_cast<StoreInst>(&I);
+				if (!store)
+					continue;
+				if (store->getPointerOperand()->stripInBoundsOffsets() != testsAlloca)
+					continue;
+				if (auto *entry = dyn_cast<Constant>(
+					    store->getValueOperand()->stripPointerCasts()))
+					addEntry(entry);
+			}
+		}
 	}
 
 	std::sort(results.begin(), results.end(),

@@ -161,7 +161,7 @@ source "$DATADIR/rustmc-config.sh"
 source "$DATADIR/rustmc_pipeline.sh"
 export GENMC_BIN OVERRIDE_LL
 
-for tool in llvm-link-21 llvm-dis-21 llvm-nm-21 rustup; do
+for tool in "llvm-link-${LLVM_VERSION}" "llvm-dis-${LLVM_VERSION}" "llvm-nm-${LLVM_VERSION}" rustup; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool '$tool' not found on PATH"
 done
 
@@ -181,6 +181,7 @@ IR_TARGET="$OUT_ROOT/ir"
 TRACE_DIR="$OUT_ROOT/traces"
 WORKDIR="$OUT_ROOT/work"
 DEPS_DIR="$IR_TARGET/debug/deps"
+BUILD_DIR="$IR_TARGET/debug/build"
 SUMMARY_FILE="$OUT_ROOT/${PROJECT_NAME}_summary.txt"
 
 rm -rf "$TRACE_DIR" "$WORKDIR"
@@ -257,7 +258,21 @@ RUSTFLAGS="${RUST_COMPILE_FLAGS[*]}" \
     --target-dir "$IR_TARGET" "${CARGO_ARGS[@]}"
 build_rc=$?
 [ "$build_rc" -eq 0 ] || die "cargo test --no-run failed (exit $build_rc)"
-[ -d "$DEPS_DIR" ] || die "no bitcode produced under $DEPS_DIR"
+[ -d "$DEPS_DIR" ] || [ -d "$BUILD_DIR" ] || die "no bitcode produced under $DEPS_DIR or $BUILD_DIR"
+
+# Collect all bitcode output directories (supports both legacy debug/deps and
+# newer Cargo debug/build/<pkg>/<hash>/out layouts, excluding incremental/).
+collect_bc_search_dirs() {
+  local dirs=()
+  [ -d "$DEPS_DIR" ] && dirs+=("$DEPS_DIR")
+  if [ -d "$BUILD_DIR" ]; then
+    local out_dir
+    while IFS= read -r out_dir; do
+      [ -n "$out_dir" ] && dirs+=("$out_dir")
+    done < <(find "$BUILD_DIR" -mindepth 3 -maxdepth 3 -type d -name out 2>/dev/null | sort)
+  fi
+  printf '%s\n' "${dirs[@]}"
+}
 
 # --------------------------------------------------------------------------
 # verify_crate <crate_name> <integration-tests-dir>
@@ -266,16 +281,25 @@ build_rc=$?
 # --------------------------------------------------------------------------
 verify_crate() {
   local crate_name="$1" tests_dir="$2"
+  local bc_dirs=()
+  while IFS= read -r d; do
+    [ -n "$d" ] && bc_dirs+=("$d")
+  done < <(collect_bc_search_dirs)
+  [ "${#bc_dirs[@]}" -gt 0 ] || return 0
 
   # Integration tests: each file under <tests_dir>/*.rs becomes a `main` binary.
   if [ -d "$tests_dir" ]; then
     while IFS= read -r test_file; do
       [ -n "$test_file" ] || continue
-      local stem
+      local stem found_bc=0 d
       stem="$(basename "${test_file%.*}")"
-      if ! select_integration_bitcode "$DEPS_DIR" "$stem" "$WORKDIR/bc.txt"; then
-        continue
-      fi
+      for d in "${bc_dirs[@]}"; do
+        if select_integration_bitcode "$d" "$stem" "$WORKDIR/bc.txt"; then
+          found_bc=1
+          break
+        fi
+      done
+      [ "$found_bc" -eq 1 ] || continue
       echo "==> Verifying integration test: $stem"
       link_and_disassemble "$WORKDIR/bc.txt" "$WORKDIR/combined.bc"
       run_genmc_discover "$WORKDIR/combined.bc" "$TRACE_DIR" \
@@ -285,7 +309,7 @@ verify_crate() {
 
   # Unit tests: with fat LTO the test binary is the largest bc for the crate.
   local unit_bc
-  unit_bc=$(find "$DEPS_DIR" -type f -name "${crate_name}-*.bc" -printf '%s %p\n' 2>/dev/null \
+  unit_bc=$(find "${bc_dirs[@]}" -maxdepth 1 -type f -name "${crate_name}-*.bc" ! -name '*.pre-lto.bc' -printf '%s %p\n' 2>/dev/null \
     | sort -rn | head -n1 | cut -d' ' -f2-)
   if [ -n "$unit_bc" ]; then
     echo "==> Verifying unit tests: $crate_name"

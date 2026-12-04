@@ -216,10 +216,9 @@ void collectFieldSizesAndOffsets(DIDerivedType *Derived, VarFieldInfo &TypeInfo,
 	}
 }
 
-VarFieldInfo collectDbgDeclareInfo(DbgDeclareInst *DebugDeclareI)
+VarFieldInfo collectDbgVariableInfo(DILocalVariable *Var)
 {
 	VarFieldInfo TypeInfo;
-	DILocalVariable *Var = DebugDeclareI->getVariable();
 	TypeInfo.VariableName = Var->getName().str();
 	if (DICompositeType *Type = dyn_cast<DICompositeType>(Var->getType())) {
 		if (DINodeArray elements = Type->getElements()) {
@@ -233,6 +232,18 @@ VarFieldInfo collectDbgDeclareInfo(DbgDeclareInst *DebugDeclareI)
 	}
 	return TypeInfo;
 }
+
+#if LLVM_VERSION_MAJOR >= 23
+VarFieldInfo collectDbgDeclareInfo(DbgVariableRecord *DebugDeclareR)
+{
+	return collectDbgVariableInfo(DebugDeclareR->getVariable());
+}
+#else
+VarFieldInfo collectDbgDeclareInfo(DbgDeclareInst *DebugDeclareI)
+{
+	return collectDbgVariableInfo(DebugDeclareI->getVariable());
+}
+#endif
 
 auto promoteMemcpy(MemCpyInst *MI, SmallVector<llvm::MemIntrinsic *> &promoted) -> bool
 {
@@ -321,7 +332,11 @@ auto PromoteMemcpy::run(Function &F, FunctionAnalysisManager &FAM) -> PreservedA
 				continue;
 			}
 
+#if LLVM_VERSION_MAJOR >= 23
+			auto DbgDeclares = findDVRDeclares(MI->getSource());
+#else
 			auto DbgDeclares = findDbgDeclares(MI->getSource());
+#endif
 			if (DbgDeclares.size() == 1) {
 				VarFieldInfo TypeInfo = collectDbgDeclareInfo(DbgDeclares[0]);
 				if (!TypeInfo.FieldSizesAndOffsets.empty()) {
@@ -344,7 +359,11 @@ auto PromoteMemcpy::run(Function &F, FunctionAnalysisManager &FAM) -> PreservedA
 				for (User *U : Count->users()) {
 					if (auto *SI = dyn_cast<StoreInst>(U)) {
 						 Value *Ptr = SI->getPointerOperand();
+#if LLVM_VERSION_MAJOR >= 23
+						 auto DbgDeclares = findDVRDeclares(Ptr);
+#else
 						 auto DbgDeclares = findDbgDeclares(Ptr);
+#endif
 					}
 				}
 			}

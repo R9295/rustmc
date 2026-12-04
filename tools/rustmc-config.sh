@@ -42,4 +42,5 @@ GENMC_FLAGS=(
   --unroll=2
 )
 
-RUST_TOOLCHAIN="nightly-2025-08-20-x86_64-unknown-linux-gnu"
+RUST_TOOLCHAIN="${RUSTMC_TOOLCHAIN:-nightly-2026-10-27-x86_64-unknown-linux-gnu}"
+LLVM_VERSION="${RUSTMC_LLVM_VERSION:-23}"

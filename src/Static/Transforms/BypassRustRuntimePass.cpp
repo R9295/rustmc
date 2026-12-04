@@ -18,6 +18,7 @@
 
 #include "BypassRustRuntimePass.hpp"
 
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
@@ -36,7 +37,6 @@ auto BypassRustRuntimePass::run(Module &M, ModuleAnalysisManager &MAM) -> Preser
 	/* Look for a call to lang_start in @main. The pattern is:
 	 *   call lang_start(ptr @user_main, i64 %argc, ptr %argv, i8 %sigpipe)
 	 * where the first argument is the user's actual main function. */
-	llvm::Regex langStartRe("^_ZN3std2rt10lang_start");
 	Function *userMain = nullptr;
 
 	for (auto &BB : *mainFn) {
@@ -45,11 +45,14 @@ auto BypassRustRuntimePass::run(Module &M, ModuleAnalysisManager &MAM) -> Preser
 			if (!call)
 				continue;
 			auto *callee = call->getCalledFunction();
-			if (!callee || !langStartRe.match(callee->getName()))
+			if (!callee)
+				continue;
+			auto demangled = llvm::demangle(callee->getName().str());
+			if (demangled.find("std::rt::lang_start") == std::string::npos)
 				continue;
 			if (call->arg_size() < 1)
 				continue;
-			userMain = dyn_cast<Function>(call->getArgOperand(0));
+			userMain = dyn_cast<Function>(call->getArgOperand(0)->stripPointerCasts());
 			break;
 		}
 		if (userMain)

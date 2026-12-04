@@ -6,6 +6,9 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Passes/PassPlugin.h>
 #include <llvm/Analysis/ConstantFolding.h>
+#if LLVM_VERSION_MAJOR >= 23
+#include <llvm/IR/ConstantFold.h>
+#endif
 
 using namespace llvm;
 

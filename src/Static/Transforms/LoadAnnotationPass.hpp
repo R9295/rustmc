@@ -42,7 +42,7 @@ private:
 	Result result_;
 };
 
-class LoadAnnotationPass : public AnalysisInfoMixin<LoadAnnotationPass> {
+class LoadAnnotationPass : public PassInfoMixin<LoadAnnotationPass> {
 public:
 	LoadAnnotationPass(LoadAnnotationAnalysisResult &LAI) : LAI_(LAI) {}
 

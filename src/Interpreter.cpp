@@ -590,7 +590,9 @@ void Interpreter::setupStaticCtorsDtors(Module &module, bool isDtors)
 		// Setup the ctor/dtor SF and quit
 		if (Function *F = dyn_cast<Function>(FP))
 			setupFunctionCall(F,
-#if LLVM_VERSION_MAJOR >= 16
+#if LLVM_VERSION_MAJOR >= 23
+					  ArrayRef<GenericValue>()
+#elif LLVM_VERSION_MAJOR >= 16
 					  std::nullopt
 #else
 					  None

@@ -410,7 +410,11 @@ static auto introduceAllocaCasts(AllocaInst *ai) -> bool
 			li->mutateType(ai->getAllocatedType());
 			auto opc = CastInst::getCastOpcode(li, false, prevType, false);
 			auto *res = CastInst::Create(opc, li, prevType, "",
+#if LLVM_VERSION_MAJOR >= 23
+						     li->getNextNode());
+#else
 						     li->getNextNonDebugInstruction());
+#endif
 			replaceUsesWithIf(li, res, [&](Use &u) {
 				auto *us = dyn_cast<Instruction>(u.getUser());
 				return us && us != res;

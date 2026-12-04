@@ -44,7 +44,7 @@ private:
 	ModelType model{};
 };
 
-class MMDetectorPass : public AnalysisInfoMixin<MMDetectorPass> {
+class MMDetectorPass : public PassInfoMixin<MMDetectorPass> {
 public:
 	MMDetectorPass(PassModuleInfo &PMI) : PMI(PMI) {}
 
