@@ -59,7 +59,11 @@
 #include <llvm/Analysis/TypeBasedAliasAnalysis.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IRPrintingPasses.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
@@ -70,15 +74,469 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/IPO/AlwaysInliner.h>
 #include <llvm/Transforms/IPO/DeadArgumentElimination.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/Internalize.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
-#include <llvm/Transforms/Scalar/JumpThreading.h>
 #include <llvm/CodeGen/ExpandReductions.h>
+#include <llvm/Transforms/Scalar/JumpThreading.h>
 #include <llvm/Transforms/Scalar/Scalarizer.h>
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Utils/Mem2Reg.h>
+#include <cctype>
+#include <chrono>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace LLVMModule {
+
+namespace {
+
+static std::string stripLtoCloneSuffix(std::string s)
+{
+	auto dot = s.rfind('.');
+	if (dot != std::string::npos && dot + 1 < s.size()) {
+		bool allDigits = true;
+		for (size_t i = dot + 1; i < s.size(); ++i) {
+			if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
+				allDigits = false;
+				break;
+			}
+		}
+		if (allDigits)
+			s.resize(dot);
+	}
+	return s;
+}
+
+static bool hasOnlyUncondBranchTo(llvm::BasicBlock *BB, llvm::BasicBlock *expectedPred,
+				  llvm::BasicBlock *expectedTarget)
+{
+	if (BB->getSinglePredecessor() != expectedPred)
+		return false;
+	if (BB->size() != 1)
+		return false;
+	auto *br = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
+	return br && br->isUnconditional() && br->getSuccessor(0) == expectedTarget;
+}
+
+struct StdMutexLockMatch {
+	llvm::Function *F = nullptr;
+	llvm::BasicBlock *fastBB = nullptr;
+	llvm::BasicBlock *slowBB = nullptr;
+	llvm::BasicBlock *otherSucc = nullptr;
+	llvm::BasicBlock *contBB = nullptr;
+	llvm::Value *mutexPtr = nullptr;
+};
+
+static bool matchStdMutexLock(llvm::Function &F, StdMutexLockMatch &out)
+{
+	llvm::CallInst *contendedCall = nullptr;
+	for (auto &I : llvm::instructions(F)) {
+		if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+			auto *callee = CI->getCalledFunction();
+			if (!callee)
+				continue;
+			auto dem = stripLtoCloneSuffix(llvm::demangle(callee->getName().str()));
+			if (dem.ends_with("::futex::Mutex>::lock_contended")) {
+				if (contendedCall)
+					return false;
+				contendedCall = CI;
+			}
+		}
+	}
+	if (!contendedCall || contendedCall->arg_size() != 1)
+		return false;
+
+	auto *mutexPtr = contendedCall->getArgOperand(0);
+	if (!llvm::isa<llvm::Argument>(mutexPtr) || !mutexPtr->getType()->isPointerTy())
+		return false;
+
+	auto *slowBB = contendedCall->getParent();
+	auto *fastBB = slowBB->getSinglePredecessor();
+	if (!fastBB || fastBB != &F.getEntryBlock())
+		return false;
+
+	auto *br = llvm::dyn_cast<llvm::BranchInst>(fastBB->getTerminator());
+	if (!br || !br->isConditional())
+		return false;
+
+	auto *slowBr = llvm::dyn_cast<llvm::BranchInst>(slowBB->getTerminator());
+	if (!slowBr || !slowBr->isUnconditional())
+		return false;
+	auto *contBB = slowBr->getSuccessor(0);
+	if (!contBB->phis().empty())
+		return false;
+
+	auto *otherSucc = (br->getSuccessor(0) == slowBB) ? br->getSuccessor(1) : br->getSuccessor(0);
+	if (otherSucc != contBB && !hasOnlyUncondBranchTo(otherSucc, fastBB, contBB))
+		return false;
+
+	auto inRemovedRegion = [&](llvm::BasicBlock *BB) {
+		return BB == fastBB || BB == slowBB || (otherSucc != contBB && BB == otherSucc);
+	};
+	for (auto *BB : {fastBB, slowBB}) {
+		for (auto &I : *BB) {
+			for (auto *U : I.users()) {
+				auto *UI = llvm::dyn_cast<llvm::Instruction>(U);
+				if (!UI || !inRemovedRegion(UI->getParent()))
+					return false;
+			}
+		}
+	}
+
+	out = {&F, fastBB, slowBB, otherSucc, contBB, mutexPtr};
+	return true;
+}
+
+struct StdMutexDropMatch {
+	llvm::Function *F = nullptr;
+	llvm::BasicBlock *unlockBB = nullptr;
+	llvm::BasicBlock *wakeBB = nullptr;
+	llvm::BasicBlock *otherSucc = nullptr;
+	llvm::BasicBlock *doneBB = nullptr;
+	llvm::AtomicRMWInst *xchg = nullptr;
+	llvm::Value *mutexPtr = nullptr;
+};
+
+static bool matchStdMutexDrop(llvm::Function &F, StdMutexDropMatch &out)
+{
+	llvm::CallInst *wakeCall = nullptr;
+	for (auto &I : llvm::instructions(F)) {
+		if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+			auto *callee = CI->getCalledFunction();
+			if (!callee)
+				continue;
+			auto dem = stripLtoCloneSuffix(llvm::demangle(callee->getName().str()));
+			if (dem.ends_with("::futex::Mutex>::wake")) {
+				if (wakeCall)
+					return false;
+				wakeCall = CI;
+			}
+		}
+	}
+	if (!wakeCall || wakeCall->arg_size() != 1)
+		return false;
+
+	auto *mutexPtr = wakeCall->getArgOperand(0);
+	auto *wakeBB = wakeCall->getParent();
+	auto *unlockBB = wakeBB->getSinglePredecessor();
+	if (!unlockBB)
+		return false;
+
+	auto *br = llvm::dyn_cast<llvm::BranchInst>(unlockBB->getTerminator());
+	if (!br || !br->isConditional())
+		return false;
+
+	auto *wakeBr = llvm::dyn_cast<llvm::BranchInst>(wakeBB->getTerminator());
+	if (!wakeBr || !wakeBr->isUnconditional())
+		return false;
+	auto *doneBB = wakeBr->getSuccessor(0);
+	if (!doneBB->phis().empty())
+		return false;
+
+	auto *otherSucc = (br->getSuccessor(0) == wakeBB) ? br->getSuccessor(1) : br->getSuccessor(0);
+	if (otherSucc != doneBB && !hasOnlyUncondBranchTo(otherSucc, unlockBB, doneBB))
+		return false;
+
+	llvm::AtomicRMWInst *xchg = nullptr;
+	for (auto &I : *unlockBB) {
+		if (auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+			auto *val = llvm::dyn_cast<llvm::ConstantInt>(RMW->getValOperand());
+			if (RMW->getOperation() == llvm::AtomicRMWInst::Xchg &&
+			    RMW->getPointerOperand() == mutexPtr && val && val->isZero()) {
+				if (xchg)
+					return false;
+				xchg = RMW;
+			}
+		}
+	}
+	if (!xchg)
+		return false;
+
+	/* Verify xchg and its users stay strictly inside unlockBB */
+	std::vector<llvm::Instruction *> work = {xchg};
+	std::unordered_set<llvm::Instruction *> seen = {xchg};
+	while (!work.empty()) {
+		auto *cur = work.back();
+		work.pop_back();
+		for (auto *U : cur->users()) {
+			auto *UI = llvm::dyn_cast<llvm::Instruction>(U);
+			if (!UI || UI->getParent() != unlockBB)
+				return false;
+			if (seen.insert(UI).second)
+				work.push_back(UI);
+		}
+	}
+
+	out = {&F, unlockBB, wakeBB, otherSucc, doneBB, xchg, mutexPtr};
+	return true;
+}
+
+static bool lowerRustMutexes(llvm::Module &mod, bool trace)
+{
+	bool hasStdCondvar = false;
+	bool hasParkingLotCondvar = false;
+	for (auto &F : mod) {
+		if (F.isDeclaration())
+			continue;
+		auto dem = stripLtoCloneSuffix(llvm::demangle(F.getName().str()));
+		if ((dem.find("std::sync::") != std::string::npos &&
+		     dem.find("condvar::Condvar>::wait") != std::string::npos) ||
+		    dem.find("futex::Condvar>::wait") != std::string::npos)
+			hasStdCondvar = true;
+		if (dem.find("parking_lot::condvar::Condvar>::wait") != std::string::npos)
+			hasParkingLotCondvar = true;
+	}
+
+	auto &ctx = mod.getContext();
+	auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+	auto *i8Ty = llvm::Type::getInt8Ty(ctx);
+	auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+	auto getFn = [&](const char *name, llvm::Type *retTy) -> llvm::FunctionCallee {
+		return mod.getOrInsertFunction(name, llvm::FunctionType::get(retTy, {ptrTy}, false));
+	};
+
+	size_t loweredPl = 0;
+	size_t loweredStd = 0;
+	size_t loweredSha = 0;
+
+	/* 0. Lower sha2::sha256::compress256 to exact native FIPS-180-4 intrinsic */
+	{
+		auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+		auto *voidTy = llvm::Type::getVoidTy(ctx);
+		auto shaFn = mod.getOrInsertFunction(
+			"__VERIFIER_sha256_compress",
+			llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false));
+		for (auto &F : mod) {
+			if (F.isDeclaration() || F.arg_size() != 3 || !F.getReturnType()->isVoidTy())
+				continue;
+			if (!F.getArg(0)->getType()->isPointerTy() ||
+			    !F.getArg(1)->getType()->isPointerTy() ||
+			    !F.getArg(2)->getType()->isIntegerTy(64))
+				continue;
+			auto dem = stripLtoCloneSuffix(llvm::demangle(F.getName().str()));
+			if (dem == "sha2::sha256::compress256") {
+				F.deleteBody();
+				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
+				llvm::IRBuilder<> B(BB);
+				B.CreateCall(shaFn, {F.getArg(0), F.getArg(1), F.getArg(2)});
+				B.CreateRetVoid();
+				++loweredSha;
+			}
+		}
+	}
+
+	/* 1. Lower parking_lot::RawMutex and RawFairMutex (1-byte AtomicU8) */
+	if (!hasParkingLotCondvar) {
+		auto plLockFn = getFn("__VERIFIER_mutex_lock_u8", i8Ty);
+		auto plUnlockFn = getFn("__VERIFIER_mutex_unlock_u8", i8Ty);
+		auto plTrylockFn = getFn("__VERIFIER_mutex_trylock_u8", i8Ty);
+
+		for (auto &F : mod) {
+			if (F.isDeclaration() || F.arg_size() != 1 ||
+			    !F.getArg(0)->getType()->isPointerTy())
+				continue;
+			auto dem = stripLtoCloneSuffix(llvm::demangle(F.getName().str()));
+			bool isPlLock =
+				dem == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>::lock" ||
+				dem == "<parking_lot::raw_fair_mutex::RawFairMutex as lock_api::mutex::RawMutex>::lock";
+			bool isPlUnlock =
+				dem == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>::unlock" ||
+				dem == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutexFair>::unlock_fair" ||
+				dem == "<parking_lot::raw_fair_mutex::RawFairMutex as lock_api::mutex::RawMutex>::unlock" ||
+				dem == "<parking_lot::raw_fair_mutex::RawFairMutex as lock_api::mutex::RawMutexFair>::unlock_fair";
+			bool isPlTrylock =
+				dem == "<parking_lot::raw_mutex::RawMutex as lock_api::mutex::RawMutex>::try_lock" ||
+				dem == "<parking_lot::raw_fair_mutex::RawFairMutex as lock_api::mutex::RawMutex>::try_lock";
+
+			if (isPlLock && F.getReturnType()->isVoidTy()) {
+				F.deleteBody();
+				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
+				llvm::IRBuilder<> B(BB);
+				B.CreateCall(plLockFn, {F.getArg(0)});
+				B.CreateRetVoid();
+				++loweredPl;
+			} else if (isPlUnlock && F.getReturnType()->isVoidTy()) {
+				F.deleteBody();
+				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
+				llvm::IRBuilder<> B(BB);
+				B.CreateCall(plUnlockFn, {F.getArg(0)});
+				B.CreateRetVoid();
+				++loweredPl;
+			} else if (isPlTrylock && F.getReturnType()->isIntegerTy(1)) {
+				F.deleteBody();
+				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
+				llvm::IRBuilder<> B(BB);
+				auto *r = B.CreateCall(plTrylockFn, {F.getArg(0)});
+				auto *ok = B.CreateICmpEQ(r, llvm::ConstantInt::get(i8Ty, 0));
+				B.CreateRet(ok);
+				++loweredPl;
+			}
+		}
+	}
+
+	/* 2. Lower std::sync::poison::mutex::Mutex<T> (4-byte AtomicU32) per type T */
+	if (!hasStdCondvar) {
+		const std::string kMutexPrefix = "<std::sync::poison::mutex::Mutex<";
+		const std::string kGuardPrefix = "<std::sync::poison::mutex::MutexGuard<";
+		const std::string kGuardDropSuffix = " as core::ops::drop::Drop>::drop";
+		const std::string kDropGluePrefix = "core::ptr::drop_glue::<std::sync::poison::mutex::MutexGuard<";
+
+		struct TypeGroup {
+			std::vector<llvm::Function *> lockFns;
+			std::vector<llvm::Function *> dropFns;
+			bool unsafe = false;
+		};
+		std::unordered_map<std::string, TypeGroup> groups;
+
+		for (auto &F : mod) {
+			if (F.isDeclaration())
+				continue;
+			auto dem = stripLtoCloneSuffix(llvm::demangle(F.getName().str()));
+			if (dem.starts_with(kMutexPrefix)) {
+				if (dem.ends_with(">>::lock")) {
+					auto T = dem.substr(kMutexPrefix.size(),
+							    dem.size() - kMutexPrefix.size() - 8);
+					groups[T].lockFns.push_back(&F);
+				} else if (dem.ends_with(">>::try_lock")) {
+					auto T = dem.substr(kMutexPrefix.size(),
+							    dem.size() - kMutexPrefix.size() - 12);
+					groups[T].unsafe = true;
+				}
+			} else if (dem.starts_with(kGuardPrefix) && dem.ends_with(kGuardDropSuffix)) {
+				auto T = dem.substr(kGuardPrefix.size(),
+						    dem.size() - kGuardPrefix.size() - kGuardDropSuffix.size() - 1);
+				groups[T].dropFns.push_back(&F);
+			} else if (dem.starts_with(kDropGluePrefix) && dem.ends_with(">>")) {
+				/* If drop_glue inlined futex::Mutex::wake directly, mark unsafe. */
+				bool callsWake = false;
+				for (auto &I : llvm::instructions(F)) {
+					if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+						if (auto *callee = CI->getCalledFunction()) {
+							auto cdem = stripLtoCloneSuffix(llvm::demangle(callee->getName().str()));
+							if (cdem.ends_with("::futex::Mutex>::wake")) {
+								callsWake = true;
+								break;
+							}
+						}
+					}
+				}
+				if (callsWake) {
+					auto T = dem.substr(kDropGluePrefix.size(),
+							    dem.size() - kDropGluePrefix.size() - 2);
+					groups[T].unsafe = true;
+				}
+			}
+		}
+
+		auto stdLockFn = getFn("__VERIFIER_mutex_lock", i32Ty);
+		auto stdUnlockFn = getFn("__VERIFIER_mutex_unlock", i32Ty);
+
+		for (auto &[T, grp] : groups) {
+			if (grp.unsafe || grp.lockFns.empty() || grp.dropFns.empty())
+				continue;
+
+			std::vector<StdMutexLockMatch> lockMatches;
+			std::vector<StdMutexDropMatch> dropMatches;
+			bool ok = true;
+			for (auto *LF : grp.lockFns) {
+				StdMutexLockMatch m;
+				if (!matchStdMutexLock(*LF, m)) {
+					ok = false;
+					break;
+				}
+				lockMatches.push_back(m);
+			}
+			for (auto *DF : grp.dropFns) {
+				if (!ok)
+					break;
+				StdMutexDropMatch m;
+				if (!matchStdMutexDrop(*DF, m)) {
+					ok = false;
+					break;
+				}
+				dropMatches.push_back(m);
+			}
+			if (!ok)
+				continue;
+
+			for (auto &m : lockMatches) {
+				auto *oldTerm = m.fastBB->getTerminator();
+				llvm::IRBuilder<> B(oldTerm);
+				auto *lockCall = B.CreateCall(stdLockFn, {m.mutexPtr});
+				B.CreateBr(m.contBB);
+				oldTerm->eraseFromParent();
+				if (m.otherSucc != m.contBB)
+					m.otherSucc->eraseFromParent();
+				m.slowBB->eraseFromParent();
+
+				std::vector<llvm::Instruction *> toErase;
+				for (auto &I : *m.fastBB) {
+					if (&I == lockCall)
+						break;
+					toErase.push_back(&I);
+				}
+				for (auto it = toErase.rbegin(); it != toErase.rend(); ++it) {
+					(*it)->dropAllReferences();
+					(*it)->eraseFromParent();
+				}
+				++loweredStd;
+			}
+
+			for (auto &m : dropMatches) {
+				llvm::IRBuilder<> B(m.xchg);
+				B.CreateCall(stdUnlockFn, {m.mutexPtr});
+
+				auto *oldTerm = m.unlockBB->getTerminator();
+				llvm::BranchInst::Create(m.doneBB, oldTerm->getIterator());
+				oldTerm->eraseFromParent();
+				if (m.otherSucc != m.doneBB)
+					m.otherSucc->eraseFromParent();
+				m.wakeBB->eraseFromParent();
+
+				/* Delete only m.xchg and its transitive users inside unlockBB */
+				std::unordered_set<llvm::Instruction *> toDrop = {m.xchg};
+				std::vector<llvm::Instruction *> work = {m.xchg};
+				while (!work.empty()) {
+					auto *cur = work.back();
+					work.pop_back();
+					for (auto *U : cur->users()) {
+						if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U)) {
+							if (UI->getParent() == m.unlockBB &&
+							    toDrop.insert(UI).second)
+								work.push_back(UI);
+						}
+					}
+				}
+				bool changed = true;
+				while (changed) {
+					changed = false;
+					for (auto it = toDrop.begin(); it != toDrop.end(); ) {
+						if ((*it)->use_empty()) {
+							(*it)->eraseFromParent();
+							it = toDrop.erase(it);
+							changed = true;
+						} else {
+							++it;
+						}
+					}
+				}
+				++loweredStd;
+			}
+		}
+	}
+
+	if (trace && (loweredPl > 0 || loweredStd > 0 || loweredSha > 0)) {
+		llvm::errs() << "[transform] lowerRustMutexes: parking_lot=" << loweredPl
+			     << " std=" << loweredStd << " sha256=" << loweredSha << "\n";
+		llvm::errs().flush();
+	}
+	return (loweredPl + loweredStd + loweredSha) > 0;
+}
+
+} // namespace
 
 auto parseLLVMModule(const std::string &filename, const std::unique_ptr<llvm::LLVMContext> &ctx)
 	-> std::unique_ptr<llvm::Module>
@@ -176,71 +634,173 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 	pb.registerLoopAnalyses(lam);
 	pb.crossRegisterProxies(lam, fam, cgam, mam);
 
+	static const bool traceTransform = std::getenv("RUSTMC_TRACE_TRANSFORM") != nullptr;
+	auto logPhase = [&](const char *label) {
+		if (!traceTransform)
+			return;
+		size_t defCount = 0;
+		for (const auto &F : mod)
+			if (!F.isDeclaration())
+				++defCount;
+		llvm::errs() << "[transform] " << label << " (defined fns=" << defCount << ")\n";
+		llvm::errs().flush();
+	};
+	logPhase("start");
+
+	/* Stub any user-requested void no-op functions before GlobalDCE so
+	 * telemetry/logging/metrics sinks don't drag in unreachable runtime graphs. */
+	if (!conf->noopFuns.empty()) {
+		for (auto &F : mod) {
+			if (F.isDeclaration() || !F.getReturnType()->isVoidTy())
+				continue;
+			auto demangled = llvm::demangle(F.getName().str());
+			bool match = false;
+			for (const auto &pat : conf->noopFuns) {
+				if (demangled.find(pat) != std::string::npos) {
+					match = true;
+					break;
+				}
+			}
+			if (!match)
+				continue;
+			F.deleteBody();
+			auto *BB = llvm::BasicBlock::Create(mod.getContext(), "entry", &F);
+			llvm::ReturnInst::Create(mod.getContext(), BB);
+		}
+	}
+
+	/* Run pre-DCE passes + Internalize + GlobalDCE first */
+	{
+		llvm::ModulePassManager dceMGR;
+		dceMGR.addPass(BypassRustRuntimePass());
+		dceMGR.addPass(FixRustAllocLTOPass());
+		dceMGR.addPass(RewriteFutexSyscallPass());
+		dceMGR.addPass(DefineLibcFunsPass());
+
+		std::unordered_set<std::string> keep;
+		if (!conf->programEntryFun.empty())
+			keep.insert(conf->programEntryFun);
+		for (const auto &entry : conf->programEntryFuns)
+			keep.insert(entry);
+		keep.insert("__VERIFIER_recovery_routine");
+		for (const auto &name : keep) {
+			if (auto *F = mod.getFunction(name))
+				F->setLinkage(llvm::GlobalValue::ExternalLinkage);
+		}
+		dceMGR.addPass(llvm::InternalizePass(
+			[keep = std::move(keep)](const llvm::GlobalValue &GV) {
+				auto name = GV.getName();
+				return name.starts_with("__VERIFIER_") ||
+				       name.starts_with("llvm.") ||
+				       keep.contains(name.str());
+			}));
+		dceMGR.addPass(llvm::GlobalDCEPass());
+		dceMGR.addPass(DeclareInternalsPass());
+		dceMGR.run(mod, mam);
+	}
+	logPhase("after GlobalDCE");
+
+	if (lowerRustMutexes(mod, traceTransform)) {
+		llvm::ModulePassManager postMutexDce;
+		postMutexDce.addPass(llvm::GlobalDCEPass());
+		postMutexDce.run(mod, mam);
+		logPhase("after lowerRustMutexes+GlobalDCE");
+	}
+
+	{
+		llvm::ModulePassManager inlMGR;
+		inlMGR.addPass(llvm::AlwaysInlinerPass());
+		inlMGR.addPass(llvm::GlobalDCEPass());
+		inlMGR.run(mod, mam);
+		logPhase("after AlwaysInlinerPass");
+	}
+
 	/*
 	 * Phase 1: Run passes up to and including IntrinsicLoweringPass.
 	 * IntrinsicLoweringPass converts llvm.memcpy intrinsics to call @memcpy(...)
 	 */
 	llvm::ModulePassManager preLinkMGR;
-
-	preLinkMGR.addPass(BypassRustRuntimePass());
-	preLinkMGR.addPass(RewriteFutexSyscallPass());
-	preLinkMGR.addPass(DeclareInternalsPass());
-	preLinkMGR.addPass(FixRustAllocLTOPass());
-	preLinkMGR.addPass(DefineLibcFunsPass());
 	preLinkMGR.addPass(MDataCollectionPass(PI));
+	preLinkMGR.run(mod, mam);
+	logPhase("after MDataCollectionPass");
 
-	if (conf->inlineFunctions)
-		preLinkMGR.addPass(FunctionInlinerPass());
-
-	{
-		llvm::FunctionPassManager fpm;
-
-		/* Expand vector reduction intrinsics (e.g. llvm.vector.reduce.add)
-		 * into scalar operations before scalarizing remaining vectors. */
-		fpm.addPass(llvm::ExpandReductionsPass());
-
-		/* Scalarize vector operations from fat LTO's SLP vectorizer.
-		 * GenMC's interpreter does not support vector types. */
-		{
-			ScalarizerPassOptions opts;
-			opts.ScalarizeLoadStore = true;
-			fpm.addPass(ScalarizerPass(opts));
-		}
-
-		fpm.addPass(FoldInterpreterUnsupportedConstants());
-
-		fpm.addPass(PromoteMemcpy());
-
-		/* PromoteMemIntrinsicPass handles constant-length memcpy by converting
-		 * them to explicit load/store sequences (field-by-field for structs).
-		 * Remaining memcpy intrinsics (dynamic length or failed promotion) will
-		 * be converted to calls by IntrinsicLoweringPass below. */
-		fpm.addPass(PromoteMemIntrinsicPass());
-
-		fpm.addPass(PromoteMemMove());
-
-		fpm.addPass(PromotePause());
-
-		/* IntrinsicLoweringPass converts remaining llvm.memcpy/memmove/memset
-		 * intrinsics to function calls @memcpy/@memmove/@memset. */
-		fpm.addPass(IntrinsicLoweringPass());
-
-		preLinkMGR.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
+	if (conf->inlineFunctions) {
+		llvm::ModulePassManager inlMGR;
+		inlMGR.addPass(FunctionInlinerPass());
+		inlMGR.run(mod, mam);
+		logPhase("after FunctionInlinerPass");
 	}
 
-	/* Run Phase 1 passes */
-	preLinkMGR.run(mod, mam);
+	auto runFpm = [&](const char *name, auto pass) {
+		llvm::FunctionPassManager fpm;
+		fpm.addPass(std::move(pass));
+		llvm::ModulePassManager mpm;
+		mpm.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
+		mpm.run(mod, mam);
+		logPhase(name);
+	};
+
+	runFpm("after ExpandReductionsPass", llvm::ExpandReductionsPass());
+	{
+		ScalarizerPassOptions opts;
+		opts.ScalarizeLoadStore = true;
+		runFpm("after ScalarizerPass", ScalarizerPass(opts));
+	}
+	runFpm("after FoldInterpreterUnsupportedConstants", FoldInterpreterUnsupportedConstants());
+	runFpm("after PromoteMemcpy", PromoteMemcpy());
+	runFpm("after PromoteMemIntrinsicPass", PromoteMemIntrinsicPass());
+	runFpm("after PromoteMemMove", PromoteMemMove());
+	runFpm("after PromotePause", PromotePause());
+	runFpm("after IntrinsicLoweringPass", IntrinsicLoweringPass());
 
 	/* Verify module after preLinkMGR passes */
 	if (llvm::verifyModule(mod, &llvm::errs())) {
 		ERROR("Module verification failed after preLinkMGR passes!\n");
 	}
+	logPhase("after Phase1 verify");
 
 	/*
 	 * Phase 2: Continue with remaining passes.
 	 * memcpy/memmove/memset remain as declarations (no body) —
 	 * they are handled at runtime by ExternalFunctions.cpp handlers.
 	 */
+
+	/* Remove strictly write-only non-escaping allocas (primarily rustc's
+	 * *.dbg.spill debug-info stack slots) that are never read or passed
+	 * anywhere. This is trivially semantics-preserving and eliminates
+	 * large numbers of dead MALLOC/Wna/FREE events in every function. */
+	{
+		for (auto &F : mod) {
+			if (F.isDeclaration())
+				continue;
+			std::vector<llvm::AllocaInst *> deadAllocas;
+			for (auto &I : F.getEntryBlock()) {
+				auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I);
+				if (!AI)
+					continue;
+				bool writeOnly = true;
+				for (auto *U : AI->users()) {
+					auto *SI = llvm::dyn_cast<llvm::StoreInst>(U);
+					if (!SI || SI->getPointerOperand() != AI ||
+					    SI->getValueOperand() == AI || SI->isVolatile() ||
+					    SI->isAtomic()) {
+						writeOnly = false;
+						break;
+					}
+				}
+				if (writeOnly)
+					deadAllocas.push_back(AI);
+			}
+			for (auto *AI : deadAllocas) {
+				std::vector<llvm::StoreInst *> stores;
+				for (auto *U : AI->users())
+					stores.push_back(llvm::cast<llvm::StoreInst>(U));
+				for (auto *SI : stores)
+					SI->eraseFromParent();
+				AI->eraseFromParent();
+			}
+		}
+	}
 
 	llvm::ModulePassManager basicOptsMGR;
 
@@ -249,15 +809,8 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 		if (conf->castElimination)
 			fpm.addPass(EliminateCastsPass());
 
-		
-		/*#if LLVM_VERSION_MAJOR < 14
-				fpm.addPass(SROA());
-		#elif LLVM_VERSION_MAJOR < 16
-				fpm.addPass(SROAPass());
-		#else
-				fpm.addPass(SROAPass(SROAOptions::PreserveCFG));
-		#endif*/
-		
+		/* SROAPass stays disabled: it can rewrite Rust BTree/Box allocas
+		 * into patterns that lose allocation provenance under GenMC. */
 		fpm.addPass(PromotePass());
 		basicOptsMGR.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
 	}
@@ -276,6 +829,7 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 		basicOptsMGR.addPass(MMDetectorPass(PI));
 
 	auto preserved = basicOptsMGR.run(mod, mam);
+	logPhase("after basicOptsMGR");
 
 	llvm::ModulePassManager loopOptsMGR;
 
@@ -298,8 +852,10 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 			createModuleToFunctionPassAdaptor(createFunctionToLoopPassAdaptor(
 				LoopUnrollPass(*conf->unroll, conf->noUnrollFuns))));
 	preserved.intersect(loopOptsMGR.run(mod, mam));
+	logPhase("after loopOptsMGR");
 
 	/* Run annotation passes last so that the module is stable */
+	llvm::ModulePassManager annotMGR;
 	{
 		llvm::FunctionPassManager fpm;
 		if (conf->assumePropagation)
@@ -310,9 +866,10 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 			fpm.addPass(LoadAnnotationPass(PI.annotInfo));
 
 		fpm.addPass(InsertUndefs());
-		basicOptsMGR.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
+		annotMGR.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
 	}
-	preserved.intersect(basicOptsMGR.run(mod, mam));
+	preserved.intersect(annotMGR.run(mod, mam));
+	logPhase("after annotMGR");
 
 	initializeModuleInfo(MI, PI);
 	assert(!llvm::verifyModule(mod, &llvm::dbgs()));

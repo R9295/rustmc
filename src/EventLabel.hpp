@@ -806,6 +806,11 @@ public:
 	/* Sets the IPR status for this read */
 	void setIPRStatus(bool status) { ipr = status; }
 
+	/* Whether this read is a raw byte-copy (memcpy/memmove/realloc) that may
+	 * legitimately touch uninitialized bytes (padding, MaybeUninit, Vec spare cap). */
+	bool allowsUninit() const { return allowUninit; }
+	void setAllowUninit(bool b) { allowUninit = b; }
+
 	/* SAVer: Getter/setter for the annotation expression */
 	const AnnotT *getAnnot() const { return annotExpr.get(); }
 	void setAnnot(std::unique_ptr<AnnotT> annot) { annotExpr = std::move(annot); }
@@ -859,6 +864,9 @@ private:
 
 	/* Whether the read has been revisited in place */
 	bool ipr = false;
+
+	/* Whether reading from uninitialized dynamic memory is allowed (raw byte copy) */
+	bool allowUninit = false;
 
 	/* SAVer: Expression for annotatable loads. This needs to have
 	 * heap-value semantics so that it does not create concurrency issues */
@@ -1347,9 +1355,11 @@ private:
 	/* Adds a read to the list of reads reading from the write */
 	void addReader(ReadLabel *rLab)
 	{
+#ifdef ENABLE_GENMC_DEBUG
 		BUG_ON(std::find_if(readers_begin(), readers_end(), [rLab](ReadLabel &oLab) {
 			       return oLab.getPos() == rLab->getPos();
 		       }) != readers_end());
+#endif
 		readerList.push_back(rLab);
 	}
 
@@ -2301,9 +2311,11 @@ private:
 
 	void addAccess(MemAccessLabel *mLab)
 	{
+#ifdef ENABLE_GENMC_DEBUG
 		BUG_ON(std::find_if(accesses_begin(), accesses_end(), [mLab](auto &oLab) {
 			       return oLab.getPos() == mLab->getPos();
 		       }) != accesses_end());
+#endif
 		accessList.push_back(*mLab);
 	}
 
@@ -2734,10 +2746,12 @@ public:
 private:
 	void addReader(ReadLabel *rLab)
 	{
+#ifdef ENABLE_GENMC_DEBUG
 		BUG_ON(std::find_if(rf_begin(rLab->getAccess()), rf_end(rLab->getAccess()),
 				    [rLab](ReadLabel &oLab) {
 					    return oLab.getPos() == rLab->getPos();
 				    }) != rf_end(rLab->getAccess()));
+#endif
 		initRfs[rLab->getAddr().align()].push_back(rLab);
 	}
 

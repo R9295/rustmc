@@ -40,6 +40,45 @@ class RADriver : public GenMCDriver {
 private:
 	enum class NodeStatus : unsigned char { unseen, entered, left };
 
+	template <typename T>
+	class SparseStampVec {
+		using StorageT = std::conditional_t<std::is_same_v<T, bool>, uint8_t, T>;
+		std::vector<StorageT> data;
+		std::vector<uint32_t> touched;
+		StorageT defVal{};
+
+	public:
+		struct Ref {
+			SparseStampVec &vec;
+			uint32_t idx;
+			operator T() const { return static_cast<T>(vec.data[idx]); }
+			bool operator==(T rhs) const { return static_cast<T>(vec.data[idx]) == rhs; }
+			bool operator!=(T rhs) const { return static_cast<T>(vec.data[idx]) != rhs; }
+			Ref &operator=(T val) {
+				auto sval = static_cast<StorageT>(val);
+				if (vec.data[idx] == vec.defVal && sval != vec.defVal)
+					vec.touched.push_back(idx);
+				vec.data[idx] = sval;
+				return *this;
+			}
+		};
+
+		void clear() {
+			for (uint32_t idx : touched)
+				data[idx] = defVal;
+			touched.clear();
+		}
+		void resize(size_t n, T def) {
+			defVal = static_cast<StorageT>(def);
+			if (data.size() < n)
+				data.resize(n, defVal);
+		}
+		size_t size() const { return data.size(); }
+		const std::vector<uint32_t> &touchedIndices() const { return touched; }
+		T operator[](uint32_t idx) const { return static_cast<T>(data[idx]); }
+		Ref operator[](uint32_t idx) { return {*this, idx}; }
+	};
+
 	struct NodeCountStatus {
 		NodeCountStatus() = default;
 		NodeCountStatus(uint16_t c, NodeStatus s) : count(c), status(s) {}
@@ -86,13 +125,13 @@ private:
 	View calculate0(const EventLabel *lab);
 	const View &getHbStableView(const EventLabel *lab) const { return lab->view(0); }
 
-	mutable std::vector<NodeStatus> visitedCalc0_0;
-	mutable std::vector<NodeStatus> visitedCalc0_1;
-	mutable std::vector<NodeStatus> visitedCalc0_2;
-	mutable std::vector<NodeStatus> visitedCalc0_3;
-	mutable std::vector<NodeStatus> visitedCalc0_4;
-	mutable std::vector<NodeStatus> visitedCalc0_5;
-	mutable std::vector<NodeStatus> visitedCalc0_6;
+	mutable SparseStampVec<NodeStatus> visitedCalc0_0;
+	mutable SparseStampVec<NodeStatus> visitedCalc0_1;
+	mutable SparseStampVec<NodeStatus> visitedCalc0_2;
+	mutable SparseStampVec<NodeStatus> visitedCalc0_3;
+	mutable SparseStampVec<NodeStatus> visitedCalc0_4;
+	mutable SparseStampVec<NodeStatus> visitedCalc0_5;
+	mutable SparseStampVec<NodeStatus> visitedCalc0_6;
 
 	void visitCalc1_0(const EventLabel *lab, View &calcRes);
 	void visitCalc1_1(const EventLabel *lab, View &calcRes);
@@ -101,27 +140,27 @@ private:
 	View calculate1(const EventLabel *lab);
 	const View &getPorfStableView(const EventLabel *lab) const { return lab->view(1); }
 
-	mutable std::vector<NodeStatus> visitedCalc1_0;
-	mutable std::vector<NodeStatus> visitedCalc1_1;
-	mutable std::vector<NodeStatus> visitedCalc1_2;
+	mutable SparseStampVec<NodeStatus> visitedCalc1_0;
+	mutable SparseStampVec<NodeStatus> visitedCalc1_1;
+	mutable SparseStampVec<NodeStatus> visitedCalc1_2;
 
 	bool visitRaceLHS0_0(const EventLabel *lab, const View &v) const;
 	bool visitRaceLHS0_1(const EventLabel *lab, const View &v) const;
 
 	bool checkRace0(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS0_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS0_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS0_0;
-	mutable std::vector<NodeStatus> visitedRaceRHS0_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS0_2;
-	mutable std::vector<NodeStatus> visitedRaceRHS0_3;
-	mutable std::vector<NodeStatus> visitedRaceRHS0_4;
-	mutable std::vector<NodeStatus> visitedRaceRHS0_5;
-	mutable std::vector<NodeStatus> visitedRaceRHS0_6;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS0_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS0_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS0_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS0_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS0_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS0_3;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS0_4;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS0_5;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS0_6;
 
-	mutable std::vector<bool> lhsAcceptRace0;
-	mutable std::vector<bool> rhsAcceptRace0;
+	mutable SparseStampVec<bool> lhsAcceptRace0;
+	mutable SparseStampVec<bool> rhsAcceptRace0;
 
 	mutable const EventLabel *racyLab0 = nullptr;
 
@@ -130,11 +169,11 @@ private:
 
 	bool checkRace1(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS1_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS1_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS1_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS1_1;
 
-	mutable std::vector<bool> lhsAcceptRace1;
-	mutable std::vector<bool> rhsAcceptRace1;
+	mutable SparseStampVec<bool> lhsAcceptRace1;
+	mutable SparseStampVec<bool> rhsAcceptRace1;
 
 	mutable const EventLabel *racyLab1 = nullptr;
 
@@ -144,19 +183,19 @@ private:
 
 	bool checkRace2(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS2_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS2_1;
-	mutable std::vector<NodeStatus> visitedRaceLHS2_2;
-	mutable std::vector<NodeStatus> visitedRaceRHS2_0;
-	mutable std::vector<NodeStatus> visitedRaceRHS2_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS2_2;
-	mutable std::vector<NodeStatus> visitedRaceRHS2_3;
-	mutable std::vector<NodeStatus> visitedRaceRHS2_4;
-	mutable std::vector<NodeStatus> visitedRaceRHS2_5;
-	mutable std::vector<NodeStatus> visitedRaceRHS2_6;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS2_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS2_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS2_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS2_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS2_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS2_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS2_3;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS2_4;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS2_5;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS2_6;
 
-	mutable std::vector<bool> lhsAcceptRace2;
-	mutable std::vector<bool> rhsAcceptRace2;
+	mutable SparseStampVec<bool> lhsAcceptRace2;
+	mutable SparseStampVec<bool> rhsAcceptRace2;
 
 	mutable const EventLabel *racyLab2 = nullptr;
 
@@ -166,12 +205,12 @@ private:
 
 	bool checkRace3(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS3_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS3_1;
-	mutable std::vector<NodeStatus> visitedRaceLHS3_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS3_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS3_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS3_2;
 
-	mutable std::vector<bool> lhsAcceptRace3;
-	mutable std::vector<bool> rhsAcceptRace3;
+	mutable SparseStampVec<bool> lhsAcceptRace3;
+	mutable SparseStampVec<bool> rhsAcceptRace3;
 
 	mutable const EventLabel *racyLab3 = nullptr;
 
@@ -181,19 +220,19 @@ private:
 
 	bool checkRace4(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS4_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS4_1;
-	mutable std::vector<NodeStatus> visitedRaceLHS4_2;
-	mutable std::vector<NodeStatus> visitedRaceRHS4_0;
-	mutable std::vector<NodeStatus> visitedRaceRHS4_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS4_2;
-	mutable std::vector<NodeStatus> visitedRaceRHS4_3;
-	mutable std::vector<NodeStatus> visitedRaceRHS4_4;
-	mutable std::vector<NodeStatus> visitedRaceRHS4_5;
-	mutable std::vector<NodeStatus> visitedRaceRHS4_6;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS4_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS4_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS4_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS4_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS4_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS4_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS4_3;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS4_4;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS4_5;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS4_6;
 
-	mutable std::vector<bool> lhsAcceptRace4;
-	mutable std::vector<bool> rhsAcceptRace4;
+	mutable SparseStampVec<bool> lhsAcceptRace4;
+	mutable SparseStampVec<bool> rhsAcceptRace4;
 
 	mutable const EventLabel *racyLab4 = nullptr;
 
@@ -203,12 +242,12 @@ private:
 
 	bool checkRace5(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS5_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS5_1;
-	mutable std::vector<NodeStatus> visitedRaceLHS5_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS5_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS5_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS5_2;
 
-	mutable std::vector<bool> lhsAcceptRace5;
-	mutable std::vector<bool> rhsAcceptRace5;
+	mutable SparseStampVec<bool> lhsAcceptRace5;
+	mutable SparseStampVec<bool> rhsAcceptRace5;
 
 	mutable const EventLabel *racyLab5 = nullptr;
 
@@ -217,18 +256,18 @@ private:
 
 	bool checkRace6(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS6_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS6_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS6_0;
-	mutable std::vector<NodeStatus> visitedRaceRHS6_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS6_2;
-	mutable std::vector<NodeStatus> visitedRaceRHS6_3;
-	mutable std::vector<NodeStatus> visitedRaceRHS6_4;
-	mutable std::vector<NodeStatus> visitedRaceRHS6_5;
-	mutable std::vector<NodeStatus> visitedRaceRHS6_6;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS6_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS6_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS6_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS6_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS6_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS6_3;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS6_4;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS6_5;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS6_6;
 
-	mutable std::vector<bool> lhsAcceptRace6;
-	mutable std::vector<bool> rhsAcceptRace6;
+	mutable SparseStampVec<bool> lhsAcceptRace6;
+	mutable SparseStampVec<bool> rhsAcceptRace6;
 
 	mutable const EventLabel *racyLab6 = nullptr;
 
@@ -237,14 +276,14 @@ private:
 
 	bool checkRace7(const EventLabel *lab) const;
 
-	mutable std::vector<NodeStatus> visitedRaceLHS7_0;
-	mutable std::vector<NodeStatus> visitedRaceLHS7_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS7_0;
-	mutable std::vector<NodeStatus> visitedRaceRHS7_1;
-	mutable std::vector<NodeStatus> visitedRaceRHS7_2;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS7_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceLHS7_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS7_0;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS7_1;
+	mutable SparseStampVec<NodeStatus> visitedRaceRHS7_2;
 
-	mutable std::vector<bool> lhsAcceptRace7;
-	mutable std::vector<bool> rhsAcceptRace7;
+	mutable SparseStampVec<bool> lhsAcceptRace7;
+	mutable SparseStampVec<bool> rhsAcceptRace7;
 
 	mutable const EventLabel *racyLab7 = nullptr;
 

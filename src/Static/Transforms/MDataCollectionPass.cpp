@@ -47,6 +47,10 @@ void collectVarName(Module &M, unsigned int ptr, Type *typ, DIType *dit, std::st
 
 	unsigned int offset = 0;
 	if (auto *AT = dyn_cast<ArrayType>(typ)) {
+		if (AT->getNumElements() > 64) {
+			info.addOffsetInfo(ptr, nameBuilder);
+			return;
+		}
 		auto *newDit = dit;
 		if (auto *dict = dyn_cast<DICompositeType>(dit)) {
 			newDit = (!dict->getBaseType())

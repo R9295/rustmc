@@ -1010,13 +1010,7 @@ bool GenMCDriver::inReplay() const
 
 MallocLabel *findAllocatingLabel(const ExecutionGraph &g, const SAddr &addr)
 {
-	auto labIt = std::find_if(label_begin(g), label_end(g), [&](auto &lab) {
-		auto *mLab = llvm::dyn_cast<MallocLabel>(&lab);
-		return mLab && mLab->contains(addr);
-	});
-	if (labIt != label_end(g))
-		return llvm::dyn_cast<MallocLabel>(&*labIt);
-	return nullptr;
+	return g.findAlloc(addr);
 }
 
 EventLabel *GenMCDriver::addLabelToGraph(std::unique_ptr<EventLabel> lab)
@@ -1135,9 +1129,13 @@ SVal GenMCDriver::getWriteValue(const EventLabel *lab, const AAccess &access)
 		return SVal();
 
 	/* If the event is the initializer, ask the interpreter about
-	 * the initial value of that memory location */
-	if (lab->getPos().isInitializer())
+	 * the initial value of that memory location (or return 0 for
+	 * dynamic allocations read via raw byte copies like memcpy/realloc). */
+	if (lab->getPos().isInitializer()) {
+		if (access.getAddr().isDynamic())
+			return SVal(0);
 		return getEE()->getLocInitVal(access);
+	}
 
 	/* Otherwise, we will get the value from the execution graph */
 	auto *wLab = llvm::dyn_cast<WriteLabel>(lab);
@@ -1256,6 +1254,8 @@ bool GenMCDriver::isHazptrProtected(const MemAccessLabel *mLab) const
 {
 	auto &g = getGraph();
 	BUG_ON(!mLab->getAddr().isDynamic());
+	if (!g.hasHazptrs())
+		return false;
 
 	auto *aLab = mLab->getAlloc();
 	BUG_ON(!aLab);
@@ -1296,8 +1296,9 @@ VerificationError GenMCDriver::checkInitializedMem(const ReadLabel *rLab)
 	/* Locks should not read from destroyed mutexes */
 	const auto *lLab = llvm::dyn_cast<LockCasReadLabel>(rLab);
 	if (lLab && getWriteValue(lLab->getRfs(), lLab->getAccess()) == SVal(-1)) {
+		const auto *rf = lLab->getRfs().empty() ? nullptr : lLab->getRfs().front().first;
 		reportError({lLab->getPos(), VerificationError::VE_UninitializedMem,
-			     "Called lock() on destroyed mutex!", lLab->getRf()});
+			     "Called lock() on destroyed mutex!", rf});
 		return VerificationError::VE_UninitializedMem;
 	}
 
@@ -1315,8 +1316,9 @@ VerificationError GenMCDriver::checkInitializedMem(const ReadLabel *rLab)
 		return VerificationError::VE_UninitializedMem;
 	}
 
-	/* Plain events should read initialized memory if they are dynamic accesses */
-	if (std::ranges::any_of(rLab->getRfs(), [](const auto &p) {
+	/* Plain events should read initialized memory if they are dynamic accesses
+	 * (except raw byte-copy operations like memcpy/memmove/realloc). */
+	if (!rLab->allowsUninit() && std::ranges::any_of(rLab->getRfs(), [](const auto &p) {
 			return isUninitializedAccess(p.second.getAddr(), p.first->getPos());
 		})) {
 		reportError({rLab->getPos(), VerificationError::VE_UninitializedMem});
@@ -2179,8 +2181,10 @@ void GenMCDriver::enumerateRfHelper(const SAddr word, std::vector<ReadRevisitMIX
 			enumerateRfHelper(word, options, stores, newCurrent, remaining.subtract(overlap), rLab, newMustUse);
 		}
 	}
-	/* Or do not read at all */
-	enumerateRfHelper(word, options, stores, current, remaining, rLab, mustUse);
+	/* Or do not read at all (skip when wLab <hb rLab covers bytes of remaining,
+	 * since any earlier co-predecessor covering those bytes would violate hb;fr). */
+	if (!(wLab && !overlap.empty() && rLab->view(0).contains(wLab->getPos())))
+		enumerateRfHelper(word, options, stores, current, remaining, rLab, mustUse);
 }
 
 std::vector<ReadRevisitMIXER::RfsT> GenMCDriver::enumerateRfOptions(std::vector<Event> stores, const AAccess &access,
@@ -3698,13 +3702,12 @@ bool GenMCDriver::revisitReadMIXER(const Revisit &rr, const ReadRevisitMIXER &rm
 		blockThread(BarrierBlockLabel::create(rLab->getPos().next()));
 	}
 
-	// TODO: Locks and MIXER?
-	///* Blocked lock -> prioritize locking thread */
-	//if (llvm::isa<LockCasReadLabel>(rLab)) {
-	//	blockThread(LockNotAcqBlockLabel::create(rLab->getPos().next()));
-	//	if (!getConf()->bound.has_value())
-	//		threadPrios = {rLab->getRf()->getPos()};
-	//}
+	/* Blocked lock -> prioritize locking thread */
+	if (llvm::isa<LockCasReadLabel>(rLab)) {
+		blockThread(LockNotAcqBlockLabel::create(rLab->getPos().next()));
+		if (!getConf()->bound.has_value() && !rfs.empty())
+			threadPrios = {rfs.front().first};
+	}
 	auto *oLab = g.getPreviousLabelST(rLab, [&](const EventLabel *oLab) {
 		return llvm::isa<SpeculativeReadLabel>(oLab);
 	});

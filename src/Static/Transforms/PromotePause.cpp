@@ -60,6 +60,51 @@ auto PromotePause::run(Function &F, FunctionAnalysisManager &FAM) -> PreservedAn
 		if (auto *CI = dyn_cast<CallInst>(&I)){
 			if (CI->getCalledFunction()) {
 				if (CI->getCalledFunction()->getName() == "llvm.x86.sse2.pause" || CI->getCalledFunction()->getName() == "llvm.x86.avx.vzeroupper" ){
+					/* If this pause sits inside a bounded spin-wait countdown loop
+					 * (e.g. Rust's std::sys::sync::mutex::futex::Mutex::lock_contended
+					 * spinning 100 times before futex_wait), clamp the initial spin count
+					 * to 1 so GenMC doesn't explore 100 redundant spin interleavings while
+					 * keeping all non-spin loops completely untouched. */
+					if (CI->getCalledFunction()->getName() == "llvm.x86.sse2.pause") {
+						BasicBlock *BB = CI->getParent();
+						for (auto &phi : BB->phis()) {
+							if (!phi.getType()->isIntegerTy())
+								continue;
+							bool hasSelfDec = false;
+							for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
+								if (phi.getIncomingBlock(k) != BB)
+									continue;
+								if (auto *BO = dyn_cast<BinaryOperator>(phi.getIncomingValue(k))) {
+									if (BO->getOpcode() == Instruction::Add &&
+									    BO->getOperand(0) == &phi) {
+										if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+											if (C->isMinusOne())
+												hasSelfDec = true;
+										}
+									} else if (BO->getOpcode() == Instruction::Sub &&
+										   BO->getOperand(0) == &phi) {
+										if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+											if (C->isOne())
+												hasSelfDec = true;
+										}
+									}
+								}
+							}
+							if (hasSelfDec) {
+								for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
+									if (phi.getIncomingBlock(k) == BB)
+										continue;
+									if (auto *C = dyn_cast<ConstantInt>(phi.getIncomingValue(k))) {
+										if (C->getSExtValue() > 1) {
+											phi.setIncomingValue(
+												k, ConstantInt::get(phi.getType(), 1));
+											modified = true;
+										}
+									}
+								}
+							}
+						}
+					}
 					promoted.push_back(CI);
 					modified = true;
 				}

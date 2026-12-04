@@ -54,15 +54,15 @@ void RADriver::visitCalc0_1(const EventLabel *lab, View &calcRes)
 	auto &g = getGraph();
 
 	visitedCalc0_1[lab->getStamp().get()] = NodeStatus::entered;
-	if (auto pLab = po_imm_pred(g, lab); pLab)if (true && pLab->isAtLeastAcquire()) {
-		auto status = visitedCalc0_4[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_4(pLab, calcRes);
-	}
 	if (auto pLab = po_imm_pred(g, lab); pLab) {
 		auto status = visitedCalc0_0[pLab->getStamp().get()];
 		if (status == NodeStatus::unseen)
 			visitCalc0_0(pLab, calcRes);
+	}
+	if (auto pLab = po_imm_pred(g, lab); pLab)if (true && pLab->isAtLeastAcquire()) {
+		auto status = visitedCalc0_4[pLab->getStamp().get()];
+		if (status == NodeStatus::unseen)
+			visitCalc0_4(pLab, calcRes);
 	}
 	if (true && lab->isAtLeastAcquire() && llvm::isa<FenceLabel>(lab))if (auto pLab = po_imm_pred(g, lab); pLab) {
 		auto status = visitedCalc0_6[pLab->getStamp().get()];
@@ -96,28 +96,27 @@ void RADriver::visitCalc0_3(const EventLabel *lab, View &calcRes)
 {
 	auto &g = getGraph();
 
-	visitedCalc0_3[lab->getStamp().get()] = NodeStatus::entered;
-	if (auto pLab = po_imm_pred(g, lab); pLab)if (true && pLab->isAtLeastRelease() && llvm::isa<FenceLabel>(pLab)) {
-		auto status = visitedCalc0_2[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_2(pLab, calcRes);
+	/* Walk po_imm_pred iteratively looking for the latest release fence /
+	 * ThreadCreate / ThreadFinish. Stop as soon as cur is already in calcRes
+	 * (its entire hb view is already covered) or after hitting the first
+	 * matching release barrier (whose view(0) covers all po-earlier barriers). */
+	for (const EventLabel *cur = lab; cur; cur = po_imm_pred(g, cur)) {
+		if (calcRes.contains(cur->getPos()))
+			break;
+		if (visitedCalc0_3[cur->getStamp().get()] != NodeStatus::unseen)
+			break;
+		visitedCalc0_3[cur->getStamp().get()] = NodeStatus::left;
+		auto *pLab = po_imm_pred(g, cur);
+		if (!pLab)
+			break;
+		if (pLab->isAtLeastRelease() &&
+		    (llvm::isa<FenceLabel>(pLab) || llvm::isa<ThreadCreateLabel>(pLab) ||
+		     llvm::isa<ThreadFinishLabel>(pLab))) {
+			if (visitedCalc0_2[pLab->getStamp().get()] == NodeStatus::unseen)
+				visitCalc0_2(pLab, calcRes);
+			break;
+		}
 	}
-	if (auto pLab = po_imm_pred(g, lab); pLab)if (true && pLab->isAtLeastRelease() && llvm::isa<ThreadCreateLabel>(pLab)) {
-		auto status = visitedCalc0_2[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_2(pLab, calcRes);
-	}
-	if (auto pLab = po_imm_pred(g, lab); pLab)if (true && pLab->isAtLeastRelease() && llvm::isa<ThreadFinishLabel>(pLab)) {
-		auto status = visitedCalc0_2[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_2(pLab, calcRes);
-	}
-	if (auto pLab = po_imm_pred(g, lab); pLab) {
-		auto status = visitedCalc0_3[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_3(pLab, calcRes);
-	}
-	visitedCalc0_3[lab->getStamp().get()] = NodeStatus::left;
 }
 
 void RADriver::visitCalc0_4(const EventLabel *lab, View &calcRes)
@@ -160,28 +159,23 @@ void RADriver::visitCalc0_6(const EventLabel *lab, View &calcRes)
 {
 	auto &g = getGraph();
 
-	visitedCalc0_6[lab->getStamp().get()] = NodeStatus::entered;
-	if (auto pLab = rf_pred(g, lab); pLab)if (true && pLab->isAtLeastRelease()) {
-		auto status = visitedCalc0_2[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_2(pLab, calcRes);
+	for (const EventLabel *cur = lab; cur; cur = po_imm_pred(g, cur)) {
+		if (visitedCalc0_6[cur->getStamp().get()] != NodeStatus::unseen)
+			break;
+		visitedCalc0_6[cur->getStamp().get()] = NodeStatus::left;
+		if (auto *pLab = rf_pred(g, cur); pLab) {
+			if (pLab->isAtLeastRelease()) {
+				if (visitedCalc0_2[pLab->getStamp().get()] == NodeStatus::unseen)
+					visitCalc0_2(pLab, calcRes);
+			}
+			if (visitedCalc0_3[pLab->getStamp().get()] == NodeStatus::unseen)
+				visitCalc0_3(pLab, calcRes);
+			if (llvm::isa<WriteLabel>(pLab) && g.isRMWStore(pLab)) {
+				if (visitedCalc0_5[pLab->getStamp().get()] == NodeStatus::unseen)
+					visitCalc0_5(pLab, calcRes);
+			}
+		}
 	}
-	if (auto pLab = rf_pred(g, lab); pLab) {
-		auto status = visitedCalc0_3[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_3(pLab, calcRes);
-	}
-	if (auto pLab = rf_pred(g, lab); pLab)if (true && llvm::isa<WriteLabel>(pLab) && ((llvm::isa<ReadLabel>(pLab) && g.isRMWLoad(pLab)) || (llvm::isa<WriteLabel>(pLab) && g.isRMWStore(pLab)))) {
-		auto status = visitedCalc0_5[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_5(pLab, calcRes);
-	}
-	if (auto pLab = po_imm_pred(g, lab); pLab) {
-		auto status = visitedCalc0_6[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitCalc0_6(pLab, calcRes);
-	}
-	visitedCalc0_6[lab->getStamp().get()] = NodeStatus::left;
 }
 
 View RADriver::calculate0(const EventLabel *lab)
@@ -348,27 +342,19 @@ void RADriver::visitRaceLHS1_0(const EventLabel *lab) const
 void RADriver::visitRaceLHS1_1(const EventLabel *lab) const
 {
 	auto &g = getGraph();
+	auto *fLab = llvm::dyn_cast<FreeLabel>(lab);
+	if (!fLab)
+		return;
 
 	visitedRaceLHS1_1[lab->getStamp().get()] = NodeStatus::entered;
-	if (true && llvm::isa<FreeLabel>(lab) && !llvm::isa<HpRetireLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<FreeLabel>(pLab) && !llvm::isa<HpRetireLabel>(pLab)) {
-		auto status = visitedRaceLHS1_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitRaceLHS1_0(pLab);
-	}
-	if (true && llvm::isa<FreeLabel>(lab) && !llvm::isa<HpRetireLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<HpRetireLabel>(pLab)) {
-		auto status = visitedRaceLHS1_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitRaceLHS1_0(pLab);
-	}
-	if (true && llvm::isa<HpRetireLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<FreeLabel>(pLab) && !llvm::isa<HpRetireLabel>(pLab)) {
-		auto status = visitedRaceLHS1_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitRaceLHS1_0(pLab);
-	}
-	if (true && llvm::isa<HpRetireLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<HpRetireLabel>(pLab)) {
-		auto status = visitedRaceLHS1_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen)
-			visitRaceLHS1_0(pLab);
+	for (const auto *pLab : g.getSameLocLabels(fLab->getFreedAddr())) {
+		if (pLab == lab)
+			continue;
+		if (llvm::isa<FreeLabel>(pLab)) {
+			auto status = visitedRaceLHS1_0[pLab->getStamp().get()];
+			if (status == NodeStatus::unseen)
+				visitRaceLHS1_0(pLab);
+		}
 	}
 	visitedRaceLHS1_1[lab->getStamp().get()] = NodeStatus::left;
 }
@@ -387,7 +373,7 @@ bool RADriver::checkRace1(const EventLabel *lab) const
 	rhsAcceptRace1.resize(g.getMaxStamp().get() + 1, false);
 
 	visitRaceLHS1_1(lab);
-	for (auto i = 0u; i < lhsAcceptRace1.size(); i++) {
+	for (uint32_t i : lhsAcceptRace1.touchedIndices()) {
 		if (lhsAcceptRace1[i] && !rhsAcceptRace1[i]) {
 			racyLab1 = &*std::find_if(label_begin(g), label_end(g), [&](auto &lab){ return lab.getStamp() == i; });
 			return false;
@@ -508,7 +494,7 @@ bool RADriver::checkRace3(const EventLabel *lab) const
 	rhsAcceptRace3.resize(g.getMaxStamp().get() + 1, false);
 
 	visitRaceLHS3_2(lab);
-	for (auto i = 0u; i < lhsAcceptRace3.size(); i++) {
+	for (uint32_t i : lhsAcceptRace3.touchedIndices()) {
 		if (lhsAcceptRace3[i] && !rhsAcceptRace3[i]) {
 			racyLab3 = &*std::find_if(label_begin(g), label_end(g), [&](auto &lab){ return lab.getStamp() == i; });
 			return false;
@@ -629,7 +615,7 @@ bool RADriver::checkRace5(const EventLabel *lab) const
 	rhsAcceptRace5.resize(g.getMaxStamp().get() + 1, false);
 
 	visitRaceLHS5_2(lab);
-	for (auto i = 0u; i < lhsAcceptRace5.size(); i++) {
+	for (uint32_t i : lhsAcceptRace5.touchedIndices()) {
 		if (lhsAcceptRace5[i] && !rhsAcceptRace5[i]) {
 			racyLab5 = &*std::find_if(label_begin(g), label_end(g), [&](auto &lab){ return lab.getStamp() == i; });
 			return false;
@@ -654,37 +640,53 @@ bool RADriver::visitRaceLHS6_0(const EventLabel *lab, const View &v) const
 bool RADriver::visitRaceLHS6_1(const EventLabel *lab, const View &v) const
 {
 	auto &g = getGraph();
+	auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab);
+	if (!mLab)
+		return true;
+	const auto &sameLoc = g.getSameLocLabels(mLab->getAddr());
 
 	visitedRaceLHS6_1[lab->getStamp().get()] = NodeStatus::entered;
-	if (true && lab->isNotAtomic() && llvm::isa<WriteLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<WriteLabel>(pLab)) {
-		auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
-			return false;
-	}
-	if (true && lab->isNotAtomic() && llvm::isa<WriteLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<ReadLabel>(pLab)) {
-		auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
-			return false;
-	}
-	if (true && lab->isNotAtomic() && llvm::isa<ReadLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<WriteLabel>(pLab)) {
-		auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
-			return false;
-	}
-	if (true && llvm::isa<WriteLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && pLab->isNotAtomic() && llvm::isa<WriteLabel>(pLab)) {
-		auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
-			return false;
-	}
-	if (true && llvm::isa<WriteLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && pLab->isNotAtomic() && llvm::isa<ReadLabel>(pLab)) {
-		auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
-			return false;
-	}
-	if (true && llvm::isa<ReadLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && pLab->isNotAtomic() && llvm::isa<WriteLabel>(pLab)) {
-		auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
-			return false;
+	if (lab->isNotAtomic() && llvm::isa<WriteLabel>(lab)) {
+		for (const auto *pLab : sameLoc) {
+			if (pLab == lab)
+				continue;
+			if (llvm::isa<WriteLabel>(pLab) || llvm::isa<ReadLabel>(pLab)) {
+				auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
+				if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
+					return false;
+			}
+		}
+	} else if (lab->isNotAtomic() && llvm::isa<ReadLabel>(lab)) {
+		for (const auto *pLab : sameLoc) {
+			if (pLab == lab)
+				continue;
+			if (llvm::isa<WriteLabel>(pLab)) {
+				auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
+				if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
+					return false;
+			}
+		}
+	} else if (llvm::isa<WriteLabel>(lab)) {
+		for (const auto *pLab : sameLoc) {
+			if (pLab == lab)
+				continue;
+			if (pLab->isNotAtomic() &&
+			    (llvm::isa<WriteLabel>(pLab) || llvm::isa<ReadLabel>(pLab))) {
+				auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
+				if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
+					return false;
+			}
+		}
+	} else if (llvm::isa<ReadLabel>(lab)) {
+		for (const auto *pLab : sameLoc) {
+			if (pLab == lab)
+				continue;
+			if (pLab->isNotAtomic() && llvm::isa<WriteLabel>(pLab)) {
+				auto status = visitedRaceLHS6_0[pLab->getStamp().get()];
+				if (status == NodeStatus::unseen && !visitRaceLHS6_0(pLab, v))
+					return false;
+			}
+		}
 	}
 	visitedRaceLHS6_1[lab->getStamp().get()] = NodeStatus::left;
 	return true;
@@ -693,6 +695,8 @@ bool RADriver::visitRaceLHS6_1(const EventLabel *lab, const View &v) const
 bool RADriver::checkRace6(const EventLabel *lab) const
 {
 	auto &g = getGraph();
+	if (g.getNumThreads() <= 1)
+		return true;
 	auto &v = lab->view(0);
 
 	visitedRaceLHS6_0.clear();
@@ -719,12 +723,19 @@ bool RADriver::visitRaceLHS7_0(const EventLabel *lab, const View &v) const
 bool RADriver::visitRaceLHS7_1(const EventLabel *lab, const View &v) const
 {
 	auto &g = getGraph();
+	auto *wLab = llvm::dyn_cast<WriteLabel>(lab);
+	if (!wLab)
+		return true;
 
 	visitedRaceLHS7_1[lab->getStamp().get()] = NodeStatus::entered;
-	if (true && llvm::isa<WriteLabel>(lab))for (auto &tmp : samelocs(g, lab)) if (auto *pLab = &tmp; true)if (true && llvm::isa<WriteLabel>(pLab)) {
-		auto status = visitedRaceLHS7_0[pLab->getStamp().get()];
-		if (status == NodeStatus::unseen && !visitRaceLHS7_0(pLab, v))
-			return false;
+	for (const auto *pLab : g.getSameLocLabels(wLab->getAddr())) {
+		if (pLab == lab)
+			continue;
+		if (llvm::isa<WriteLabel>(pLab)) {
+			auto status = visitedRaceLHS7_0[pLab->getStamp().get()];
+			if (status == NodeStatus::unseen && !visitRaceLHS7_0(pLab, v))
+				return false;
+		}
 	}
 	visitedRaceLHS7_1[lab->getStamp().get()] = NodeStatus::left;
 	return true;
@@ -733,6 +744,8 @@ bool RADriver::visitRaceLHS7_1(const EventLabel *lab, const View &v) const
 bool RADriver::checkRace7(const EventLabel *lab) const
 {
 	auto &g = getGraph();
+	if (g.getNumThreads() <= 1)
+		return true;
 	auto &v = lab->view(1);
 
 	visitedRaceLHS7_0.clear();
@@ -927,14 +940,29 @@ std::vector<Event> RADriver::getCoherentStores(const ReadLabel *rLab)
 	auto &g = getGraph();
 	std::vector<Event> stores;
 
-	/* Under MIXER, inconcistent choices are discarded during rf-enumeration */
+	/* Under MIXER, inconsistent choices are discarded during rf-enumeration.
+	 * However, any store w in co(access) with w <hb rLab makes it impossible
+	 * for rLab to read any byte written by w from an earlier co-predecessor
+	 * (or INIT) without violating RA coherence (hb;fr). Stop scanning backwards
+	 * as soon as all bytes of access are covered by hb-before stores. */
 	if (getConf()->mixer) {
 		const auto &access = rLab->getAccess();
-		auto begIt = g.co_begin(access);
-		stores.push_back(Event::getInit());
-		auto endIt = g.co_end(access);
-		std::transform(begIt, endIt, std::back_inserter(stores),
-				[&](auto &lab) { return lab.getPos(); });
+		const auto &hbView = rLab->view(0);
+		AAccess::WordFragment remaining(access);
+		for (auto rit = g.co_rbegin(access), rend = g.co_rend(access); rit != rend; ++rit) {
+			stores.push_back(rit->getPos());
+			if (hbView.contains(rit->getPos())) {
+				auto ov = rit->getAccess().getOverlap(remaining);
+				if (!ov.empty()) {
+					remaining = remaining.subtract(ov);
+					if (remaining.empty())
+						break;
+				}
+			}
+		}
+		if (!remaining.empty())
+			stores.push_back(Event::getInit());
+		std::reverse(stores.begin(), stores.end());
 		return stores;
 	}
 

@@ -34,6 +34,7 @@
 #include <llvm/ADT/StringMap.h>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <ranges>
 #include <unordered_map>
@@ -361,6 +362,29 @@ public:
 		return locCO.erase(StoreList::iterator(wLab));
 	}
 
+	/* Returns all MemAccessLabels/FreeLabels at exact address ADDR in O(1) */
+	const std::vector<const EventLabel *> &getSameLocLabels(const SAddr &addr) const
+	{
+		static const std::vector<const EventLabel *> empty;
+		auto it = addrLabels.find(addr);
+		return it != addrLabels.end() ? it->second : empty;
+	}
+
+	/* Returns true if any HpProtectLabel currently exists in the graph */
+	bool hasHazptrs() const { return numHpProtect > 0; }
+
+	/* Allocation lookup in O(log M) via address-indexed map */
+	MallocLabel *findAlloc(const SAddr &addr) const
+	{
+		if (!addr.isDynamic() || allocMap.empty())
+			return nullptr;
+		auto it = allocMap.upper_bound(addr);
+		if (it == allocMap.begin())
+			return nullptr;
+		--it;
+		return it->second->contains(addr) ? it->second : nullptr;
+	}
+
 	/* Removes the last event from THREAD.
 	 * If it is a read, updates the rf-lists.
 	 * If it is a write, makes all readers read BOT. */
@@ -651,8 +675,52 @@ protected:
 
 	void setEventLabel(Event e, std::unique_ptr<EventLabel> lab)
 	{
+		if (auto *oldLab = events[e.thread][e.index].get()) {
+			if (auto *oldA = llvm::dyn_cast<MallocLabel>(oldLab))
+				allocMap.erase(oldA->getAllocAddr());
+			if (llvm::isa<HpProtectLabel>(oldLab))
+				--numHpProtect;
+			unindexAddrLabel(oldLab);
+		}
+		if (auto *newLab = lab.get()) {
+			if (auto *newA = llvm::dyn_cast<MallocLabel>(newLab))
+				allocMap[newA->getAllocAddr()] = newA;
+			if (llvm::isa<HpProtectLabel>(newLab))
+				++numHpProtect;
+			indexAddrLabel(newLab);
+		}
 		events[e.thread][e.index] = std::move(lab);
 	};
+
+	void indexAddrLabel(const EventLabel *lab)
+	{
+		if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab))
+			addrLabels[mLab->getAddr()].push_back(lab);
+		else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab))
+			addrLabels[fLab->getFreedAddr()].push_back(lab);
+	}
+
+	void unindexAddrLabel(const EventLabel *lab)
+	{
+		SAddr addr;
+		if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab))
+			addr = mLab->getAddr();
+		else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab))
+			addr = fLab->getFreedAddr();
+		else
+			return;
+		auto it = addrLabels.find(addr);
+		if (it == addrLabels.end())
+			return;
+		auto &vec = it->second;
+		for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
+			if (*rit == lab) {
+				*rit = vec.back();
+				vec.pop_back();
+				return;
+			}
+		}
+	}
 
 	/* Returns the next available stamp (and increases the counter) */
 	Stamp nextStamp() { return timestamp++; }
@@ -694,6 +762,15 @@ protected:
 	Stamp timestamp = 0;
 
 	LocMap coherence;
+
+	/* Address-indexed map of active MallocLabels for O(log M) findAlloc() */
+	std::map<SAddr, MallocLabel *> allocMap;
+
+	/* Active HpProtectLabel count for O(1) fast path in isHazptrProtected() */
+	unsigned int numHpProtect = 0;
+
+	/* Exact-address index of MemAccessLabels and FreeLabels for O(1) samelocs() */
+	std::unordered_map<SAddr, std::vector<const EventLabel *>> addrLabels;
 
 	/* Pers: The ID of the recovery routine.
 	 * It should be -1 if not in recovery mode, or have the

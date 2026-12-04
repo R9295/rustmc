@@ -21,8 +21,14 @@ run_genmc_discover() {
   local filter_args=()
   [ -n "${RUST_TEST_FILTER:-}" ] && filter_args+=("--rust-test-filter=${RUST_TEST_FILTER}")
 
+  local extra_flags=()
+  if [ -n "${RUSTMC_EXTRA_GENMC_FLAGS:-}" ]; then
+    # shellcheck disable=SC2206
+    extra_flags=(${RUSTMC_EXTRA_GENMC_FLAGS})
+  fi
+
   local rc=0
-  "${GENMC_BIN}" "${GENMC_FLAGS[@]}" \
+  "${GENMC_BIN}" "${GENMC_FLAGS[@]}" "${extra_flags[@]}" \
     --discover-rust-tests \
     "${filter_args[@]}" \
     --per-test-timeout=3600 \
@@ -89,7 +95,9 @@ link_and_disassemble() {
   local input_list="$1" output_bc="$2"
   "llvm-link-${LLVM_VERSION:-23}" --internalize --override="${OVERRIDE_LL}" \
     -o "$output_bc" "@${input_list}"
-  "llvm-dis-${LLVM_VERSION:-23}" -o "${output_bc%.bc}.ll" "$output_bc"
+  if [ "${RUSTMC_DISASSEMBLE:-0}" = "1" ]; then
+    "llvm-dis-${LLVM_VERSION:-23}" -o "${output_bc%.bc}.ll" "$output_bc"
+  fi
 }
 
 # Summarize verification results from a trace directory into a summary file.

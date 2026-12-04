@@ -119,6 +119,9 @@ enum class InternalFunctions {
 	FN_Memmove,
 	FN_Memset,
 	/* Memory intrinsics */
+
+	FN_Sha256Compress,
+	/* Pure crypto acceleration */
 };
 
 extern const std::unordered_map<std::string, InternalFunctions> internalFunNames;

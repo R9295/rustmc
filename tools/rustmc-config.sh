@@ -33,13 +33,15 @@ RUST_COMPILE_FLAGS=(
 )
 
 GENMC_FLAGS=(
+  --input-from-bitcode-file
   --mixer
   --disable-spin-assume
   --disable-loop-jump-threading
   --disable-code-condenser
+  --disable-instruction-caching
+  --disable-function-inliner
   --print-error-trace
   --disable-stop-on-system-error
-  --unroll=2
 )
 
 RUST_TOOLCHAIN="${RUSTMC_TOOLCHAIN:-nightly-2026-10-27-x86_64-unknown-linux-gnu}"

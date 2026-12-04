@@ -47,6 +47,9 @@ const std::unordered_map<std::string, InternalFunctions> internalFunNames = {
 	{"__VERIFIER_mutex_unlock", InternalFunctions::FN_MutexUnlock},
 	{"__VERIFIER_mutex_trylock", InternalFunctions::FN_MutexTrylock},
 	{"__VERIFIER_mutex_destroy", InternalFunctions::FN_MutexDestroy},
+	{"__VERIFIER_mutex_lock_u8", InternalFunctions::FN_MutexLock},
+	{"__VERIFIER_mutex_unlock_u8", InternalFunctions::FN_MutexUnlock},
+	{"__VERIFIER_mutex_trylock_u8", InternalFunctions::FN_MutexTrylock},
 	{"__VERIFIER_barrier_init", InternalFunctions::FN_BarrierInit},
 	{"__VERIFIER_barrier_wait", InternalFunctions::FN_BarrierWait},
 	{"__VERIFIER_barrier_destroy", InternalFunctions::FN_BarrierDestroy},
@@ -87,4 +90,6 @@ const std::unordered_map<std::string, InternalFunctions> internalFunNames = {
 	{"memcpy", InternalFunctions::FN_Memcpy},
 	{"memmove", InternalFunctions::FN_Memmove},
 	{"memset", InternalFunctions::FN_Memset},
+	/* Pure deterministic SHA-256 block compression */
+	{"__VERIFIER_sha256_compress", InternalFunctions::FN_Sha256Compress},
 };

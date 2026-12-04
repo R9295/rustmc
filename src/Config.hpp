@@ -69,6 +69,7 @@ public:
 	/*** Transformation options ***/
 	std::optional<unsigned> unroll;
 	VSet<std::string> noUnrollFuns;
+	std::vector<std::string> noopFuns;
 	bool castElimination;
 	bool inlineFunctions;
 	bool loopJumpThreading;

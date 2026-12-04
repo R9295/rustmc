@@ -26,6 +26,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Alignment.h>
+#include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/Regex.h>
 
 #include <string>
@@ -341,6 +342,25 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 			F.deleteBody();
 			auto *BB = BasicBlock::Create(M.getContext(), "entry", &F);
 			ReturnInst::Create(M.getContext(), BB);
+			modified = true;
+		}
+	}
+
+	/* Provide zero-initialized definitions for any remaining external global
+	 * declarations that are not present in the host dynamic symbol table (e.g.
+	 * native C/asm CPU feature flags like ring_core_*_available). Otherwise
+	 * LLVM's ExecutionEngine::emitGlobals aborts before execution starts. */
+	{
+		for (auto &GV : M.globals()) {
+			if (!GV.isDeclaration() || GV.getName().starts_with("llvm."))
+				continue;
+			if (!GV.getValueType()->isSized())
+				continue;
+			if (llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(
+				    GV.getName().str()))
+				continue;
+			GV.setInitializer(Constant::getNullValue(GV.getValueType()));
+			GV.setLinkage(GlobalValue::InternalLinkage);
 			modified = true;
 		}
 	}

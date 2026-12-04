@@ -799,6 +799,7 @@ private:  // Helper functions
   DECLARE_CUSTOM_OPCODE(Memcpy);
   DECLARE_CUSTOM_OPCODE(Memmove);
   DECLARE_CUSTOM_OPCODE(Memset);
+  DECLARE_CUSTOM_OPCODE(Sha256Compress);
 
   void callInternalFunction(Function *F, const std::vector<GenericValue> &ArgVals,
 			    const std::unique_ptr<EventDeps> &deps);

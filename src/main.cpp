@@ -26,6 +26,7 @@
 #include "config.h"
 
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/Support/Signals.h>
 
 #include <algorithm>
 #include <chrono>
@@ -182,6 +183,7 @@ void printVerificationResults(const std::shared_ptr<const Config> &conf,
 
 auto main(int argc, char **argv) -> int
 {
+	llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
 	auto begin = std::chrono::high_resolution_clock::now();
 	auto conf = std::make_shared<Config>();
 

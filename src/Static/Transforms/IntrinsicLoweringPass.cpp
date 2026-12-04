@@ -63,10 +63,47 @@ auto runOnBasicBlock(BasicBlock &BB, IntrinsicLowering *IL) -> bool
 		case llvm::Intrinsic::fptoui_sat:
 		case llvm::Intrinsic::fabs:
 		case llvm::Intrinsic::fptosi_sat:
-		case llvm::Intrinsic::abs:
 		case Intrinsic::fma:
-		case Intrinsic::bitreverse:
 			break;
+
+		case Intrinsic::bitreverse: {
+			IRBuilder<> builder(I->getParent(), I->getIterator());
+			Value *op = I->getArgOperand(0);
+			Type *ty = op->getType();
+			unsigned bw = ty->getScalarSizeInBits();
+			Value *one = ConstantInt::get(ty, APInt(bw, 1));
+			Value *res = ConstantInt::get(ty, APInt(bw, 0));
+			for (unsigned b = 0; b < bw; ++b) {
+				Value *shifted = (b == 0) ? op
+							  : builder.CreateLShr(
+								    op, ConstantInt::get(ty, APInt(bw, b)));
+				Value *bit = builder.CreateAnd(shifted, one);
+				unsigned dstBit = bw - 1 - b;
+				Value *placed =
+					(dstBit == 0)
+						? bit
+						: builder.CreateShl(
+							  bit, ConstantInt::get(ty, APInt(bw, dstBit)));
+				res = builder.CreateOr(res, placed);
+			}
+			I->replaceAllUsesWith(res);
+			I->eraseFromParent();
+			modified = true;
+			break;
+		}
+
+		case llvm::Intrinsic::abs: {
+			IRBuilder<> builder(I->getParent(), I->getIterator());
+			Value *op = I->getArgOperand(0);
+			Value *zero = Constant::getNullValue(op->getType());
+			Value *isNeg = builder.CreateICmpSLT(op, zero);
+			Value *neg = builder.CreateNeg(op);
+			Value *result = builder.CreateSelect(isNeg, neg, op);
+			I->replaceAllUsesWith(result);
+			I->eraseFromParent();
+			modified = true;
+			break;
+		}
 
 		// Lower smax/smin/umax/umin to icmp + select
 		case Intrinsic::smax:
@@ -427,9 +464,36 @@ auto runOnBasicBlock(BasicBlock &BB, IntrinsicLowering *IL) -> bool
 						IL->LowerIntrinsicCall(I);
 						modified = true;
 						break;
+					} else if (BitSize > 8 && BitSize % 8 == 0) {
+						IRBuilder<> builder(I->getParent(), I->getIterator());
+						Type *ty = V->getType();
+						unsigned numBytes = BitSize / 8;
+						Value *mask = ConstantInt::get(ty, APInt(BitSize, 0xFF));
+						Value *res = ConstantInt::get(ty, APInt(BitSize, 0));
+						for (unsigned b = 0; b < numBytes; ++b) {
+							unsigned srcShift = b * 8;
+							unsigned dstShift = (numBytes - 1 - b) * 8;
+							Value *shifted =
+								(srcShift == 0)
+									? V
+									: builder.CreateLShr(
+										  V, ConstantInt::get(
+											     ty, APInt(BitSize, srcShift)));
+							Value *byteVal = builder.CreateAnd(shifted, mask);
+							Value *placed =
+								(dstShift == 0)
+									? byteVal
+									: builder.CreateShl(
+										  byteVal,
+										  ConstantInt::get(
+											  ty, APInt(BitSize, dstShift)));
+							res = builder.CreateOr(res, placed);
+						}
+						I->replaceAllUsesWith(res);
+						I->eraseFromParent();
+						modified = true;
+						break;
 					} else {
-						// errs() << "Unhandled type size of value to
-						// byteswap";
 						break;
 					}
 				} else {

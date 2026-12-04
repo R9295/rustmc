@@ -54,7 +54,22 @@ auto DefineLibcFunsPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedA
 	replaceFunWithNop(M, "fopen");
 	replaceFunWithNop(M, "fflush");
 	replaceFunWithNop(M, "fprintf");
-	return PreservedAnalyses::all();
+	replaceFunWithNop(M, "mkdir");
+
+	/* LLVM -O3 lowers memcmp(...) == 0 to bcmp(...). Redirect bcmp to the
+	 * modelled memcmp implementation so it never falls through to native
+	 * glibc via libffi on GenMC virtual addresses. */
+	if (auto *bcmpF = M.getFunction("bcmp")) {
+		if (bcmpF->isDeclaration()) {
+			if (auto *memcmpF = M.getFunction("memcmp")) {
+				if (bcmpF->getFunctionType() == memcmpF->getFunctionType()) {
+					bcmpF->replaceAllUsesWith(memcmpF);
+					bcmpF->eraseFromParent();
+				}
+			}
+		}
+	}
+	return PreservedAnalyses::none();
 }
 
 //-----------------------------------------------------------------------------

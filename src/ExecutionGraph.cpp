@@ -167,26 +167,14 @@ Event ExecutionGraph::getMatchingSpeculativeRead(Event conf, Event *sc /* = null
 
 Event ExecutionGraph::getMalloc(const SAddr &addr) const
 {
-	auto it = std::find_if(label_begin(*this), label_end(*this), [&](auto &lab) {
-		if (auto *aLab = llvm::dyn_cast<MallocLabel>(&lab))
-			return aLab->contains(addr);
-		return false;
-	});
-	return it != label_end(*this) ? it->getPos() : Event::getInit();
+	auto *aLab = findAlloc(addr);
+	return aLab ? aLab->getPos() : Event::getInit();
 }
 
 Event ExecutionGraph::getMallocCounterpart(const FreeLabel *fLab) const
 {
-	for (auto i = 0u; i < getNumThreads(); i++) {
-		for (auto j = 0u; j < getThreadSize(i); j++) {
-			const EventLabel *oLab = getEventLabel(Event(i, j));
-			if (auto *aLab = llvm::dyn_cast<MallocLabel>(oLab)) {
-				if (aLab->getAllocAddr() == fLab->getFreedAddr())
-					return aLab->getPos();
-			}
-		}
-	}
-	return Event::getInit();
+	auto it = allocMap.find(fLab->getFreedAddr());
+	return it != allocMap.end() ? it->second->getPos() : Event::getInit();
 }
 
 Event ExecutionGraph::getMinimumStampEvent(const std::vector<Event> &es) const
@@ -294,7 +282,13 @@ EventLabel *ExecutionGraph::addLabelToGraph(std::unique_ptr<EventLabel> lab)
 		events[pos.thread].push_back(std::move(lab));
 	}
 	BUG_ON(pos.index > events[pos.thread].size());
-	return getEventLabel(pos);
+	auto *added = getEventLabel(pos);
+	if (auto *aLab = llvm::dyn_cast<MallocLabel>(added))
+		allocMap[aLab->getAllocAddr()] = aLab;
+	if (llvm::isa<HpProtectLabel>(added))
+		++numHpProtect;
+	indexAddrLabel(added);
+	return added;
 }
 
 /************************************************************
@@ -341,9 +335,13 @@ void ExecutionGraph::removeLast(unsigned int thread)
 		dLab->getAlloc()->setFree(nullptr);
 	}
 	if (auto *aLab = llvm::dyn_cast<MallocLabel>(lab)) {
+		allocMap.erase(aLab->getAllocAddr());
 		if (auto *dLab = llvm::dyn_cast_or_null<FreeLabel>(aLab->getFree()))
 			dLab->setAlloc(nullptr);
 	}
+	if (llvm::isa<HpProtectLabel>(lab))
+		--numHpProtect;
+	unindexAddrLabel(lab);
 	/* Nothing to do for create/join: childId remains the same */
 	resizeThread(lab->getPos());
 }
@@ -593,6 +591,14 @@ void ExecutionGraph::cutToStamp(Stamp stamp)
 	/* Restrict the graph according to the view (keep begins around) */
 	for (auto i = 0u; i < getNumThreads(); i++) {
 		auto &thr = events[i];
+		for (auto j = preds->getMax(i) + 1; j < thr.size(); ++j) {
+			if (auto *aLab = llvm::dyn_cast_or_null<MallocLabel>(thr[j].get()))
+				allocMap.erase(aLab->getAllocAddr());
+			if (llvm::isa_and_nonnull<HpProtectLabel>(thr[j].get()))
+				--numHpProtect;
+			if (thr[j])
+				unindexAddrLabel(thr[j].get());
+		}
 		thr.erase(thr.begin() + preds->getMax(i) + 1, thr.end());
 	}
 	return;

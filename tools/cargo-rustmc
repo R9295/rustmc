@@ -307,10 +307,16 @@ verify_crate() {
     done < <(find "$tests_dir" -maxdepth 1 -name '*.rs' -type f 2>/dev/null | sort)
   fi
 
-  # Unit tests: with fat LTO the test binary is the largest bc for the crate.
-  local unit_bc
-  unit_bc=$(find "${bc_dirs[@]}" -maxdepth 1 -type f -name "${crate_name}-*.bc" ! -name '*.pre-lto.bc' -printf '%s %p\n' 2>/dev/null \
-    | sort -rn | head -n1 | cut -d' ' -f2-)
+  # Unit tests: with fat LTO the test binary is the largest bc for the crate that exports `main`.
+  local unit_bc="" cand
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    if "llvm-nm-${LLVM_VERSION:-23}" "$cand" 2>/dev/null | grep -q " T main$"; then
+      unit_bc="$cand"
+      break
+    fi
+  done < <(find "${bc_dirs[@]}" -maxdepth 1 -type f -name "${crate_name}-*.bc" ! -name '*.pre-lto.bc' -printf '%s %p\n' 2>/dev/null \
+    | sort -rn | cut -d' ' -f2-)
   if [ -n "$unit_bc" ]; then
     echo "==> Verifying unit tests: $crate_name"
     echo "$unit_bc" > "$WORKDIR/bc.txt"

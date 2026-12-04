@@ -284,22 +284,22 @@ static bool ffiInvoke(RawFunc Fn, Function *F, const std::vector<GenericValue> &
 	if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, NumArgs, rtype, &args[0]) == FFI_OK) {
 		SmallVector<uint8_t, 128> ret;
 		if (RetTy->getTypeID() != Type::VoidTyID)
-			ret.resize(TD->getTypeStoreSize(RetTy));
+			ret.resize(std::max<size_t>(TD->getTypeStoreSize(RetTy), sizeof(ffi_arg)), 0);
 		ffi_call(&cif, Fn, ret.data(), values.data());
 		switch (RetTy->getTypeID()) {
 		case Type::IntegerTyID:
 			switch (cast<IntegerType>(RetTy)->getBitWidth()) {
 			case 8:
-				Result.IntVal = APInt(8, *(int8_t *)ret.data());
+				Result.IntVal = APInt(8, *(uint8_t *)ret.data());
 				break;
 			case 16:
-				Result.IntVal = APInt(16, *(int16_t *)ret.data());
+				Result.IntVal = APInt(16, *(uint16_t *)ret.data());
 				break;
 			case 32:
-				Result.IntVal = APInt(32, *(int32_t *)ret.data());
+				Result.IntVal = APInt(32, *(uint32_t *)ret.data());
 				break;
 			case 64:
-				Result.IntVal = APInt(64, *(int64_t *)ret.data());
+				Result.IntVal = APInt(64, *(uint64_t *)ret.data());
 				break;
 			}
 			break;
@@ -355,8 +355,15 @@ GenericValue Interpreter::callExternalFunction(Function *F,
 
 	GenericValue Result;
 	const llvm::DataLayout *DL = &getDataLayout();
-	if (RawFn != 0 && ffiInvoke(RawFn, F, ArgVals, DL, Result))
-		return Result;
+	if (RawFn != 0) {
+		static const bool traceFFI = std::getenv("RUSTMC_TRACE_FFI") != nullptr;
+		if (traceFFI) {
+			errs() << "[ffi] " << F->getName() << "\n";
+			errs().flush();
+		}
+		if (ffiInvoke(RawFn, F, ArgVals, DL, Result))
+			return Result;
+	}
 #endif // USE_LIBFFI
 
 	if (F->getName() == "__main"){
@@ -535,7 +542,7 @@ static GenericValue lle_X_sscanf(FunctionType *FT, const std::vector<GenericValu
 
 	GenericValue GV;
 	GV.IntVal = APInt(32, sscanf(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6],
-				     Args[7], Args[8], Args[9]));
+				     Args[7], Args[8], Args[9]), true);
 	return GV;
 }
 
@@ -550,7 +557,7 @@ static GenericValue lle_X_scanf(FunctionType *FT, const std::vector<GenericValue
 
 	GenericValue GV;
 	GV.IntVal = APInt(32, scanf(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6],
-				    Args[7], Args[8], Args[9]));
+				    Args[7], Args[8], Args[9]), true);
 	return GV;
 }
 
