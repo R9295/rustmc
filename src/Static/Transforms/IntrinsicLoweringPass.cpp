@@ -60,11 +60,66 @@ auto runOnBasicBlock(BasicBlock &BB, IntrinsicLowering *IL) -> bool
 		case llvm::Intrinsic::vaend:
 		case llvm::Intrinsic::vacopy:
 		case llvm::Intrinsic::powi:
-		case llvm::Intrinsic::fptoui_sat:
 		case llvm::Intrinsic::fabs:
-		case llvm::Intrinsic::fptosi_sat:
 		case Intrinsic::fma:
 			break;
+
+		case llvm::Intrinsic::fptoui_sat:
+		case llvm::Intrinsic::fptosi_sat: {
+			Value *op = I->getArgOperand(0);
+			Type *srcTy = op->getType();
+			Type *dstTy = I->getType();
+			if (!srcTy->isFloatingPointTy() || !dstTy->isIntegerTy())
+				break;
+			IRBuilder<> builder(I->getParent(), I->getIterator());
+			unsigned bw = dstTy->getIntegerBitWidth();
+			const fltSemantics &sem = srcTy->getFltSemantics();
+			bool isSigned = (I->getIntrinsicID() == llvm::Intrinsic::fptosi_sat);
+
+			Value *zeroFP = ConstantFP::get(srcTy, 0.0);
+			Value *zeroInt = ConstantInt::get(dstTy, APInt(bw, 0));
+
+			if (!isSigned) {
+				APFloat upperAP(sem, 1);
+				upperAP = scalbn(upperAP, static_cast<int>(bw),
+						 APFloat::rmNearestTiesToEven);
+				Value *upperFP = ConstantFP::get(srcTy, upperAP);
+				Value *umax = ConstantInt::get(dstTy, APInt::getMaxValue(bw));
+
+				Value *geZero = builder.CreateFCmpOGE(op, zeroFP);
+				Value *ltUpper = builder.CreateFCmpOLT(op, upperFP);
+				Value *inRange = builder.CreateAnd(geZero, ltUpper);
+				Value *safeOp = builder.CreateSelect(inRange, op, zeroFP);
+				Value *conv = builder.CreateFPToUI(safeOp, dstTy);
+				Value *clampedHi = builder.CreateSelect(ltUpper, conv, umax);
+				Value *res = builder.CreateSelect(geZero, clampedHi, zeroInt);
+				I->replaceAllUsesWith(res);
+			} else {
+				APFloat upperAP(sem, 1);
+				upperAP = scalbn(upperAP, static_cast<int>(bw - 1),
+						 APFloat::rmNearestTiesToEven);
+				APFloat lowerAP = upperAP;
+				lowerAP.changeSign();
+				Value *upperFP = ConstantFP::get(srcTy, upperAP);
+				Value *lowerFP = ConstantFP::get(srcTy, lowerAP);
+				Value *smin = ConstantInt::get(dstTy, APInt::getSignedMinValue(bw));
+				Value *smax = ConstantInt::get(dstTy, APInt::getSignedMaxValue(bw));
+
+				Value *isNaN = builder.CreateFCmpUNO(op, op);
+				Value *geLower = builder.CreateFCmpOGE(op, lowerFP);
+				Value *ltUpper = builder.CreateFCmpOLT(op, upperFP);
+				Value *inRange = builder.CreateAnd(geLower, ltUpper);
+				Value *safeOp = builder.CreateSelect(inRange, op, zeroFP);
+				Value *conv = builder.CreateFPToSI(safeOp, dstTy);
+				Value *clampedHi = builder.CreateSelect(ltUpper, conv, smax);
+				Value *clampedLo = builder.CreateSelect(geLower, clampedHi, smin);
+				Value *res = builder.CreateSelect(isNaN, zeroInt, clampedLo);
+				I->replaceAllUsesWith(res);
+			}
+			I->eraseFromParent();
+			modified = true;
+			break;
+		}
 
 		case Intrinsic::bitreverse: {
 			IRBuilder<> builder(I->getParent(), I->getIterator());

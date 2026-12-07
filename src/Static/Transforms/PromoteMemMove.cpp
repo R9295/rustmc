@@ -1,6 +1,7 @@
 #include "PromoteMemMove.hpp"
 
 #include "../../Error.hpp"
+#include <algorithm>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 #include <llvm/IR/BasicBlock.h>
@@ -35,99 +36,68 @@ void removePromoted3(std::ranges::input_range auto &&promoted)
 	}
 }
 
-bool promoteMemMove(MemMoveInst *MI, SmallVector<llvm::MemIntrinsic *, 8> &promoted, int length){
-	IRBuilder<> builder(MI);
-	Type *I64Type = Type::getInt64Ty(MI->getContext());
-	Type *I8Type = Type::getInt8Ty(MI->getContext());
-	auto *nullInt = Constant::getNullValue(I64Type);
-
-	Value *promote3xI64_load0 = builder.CreateLoad(I64Type, MI->getSource());
-	builder.CreateStore(promote3xI64_load0, MI->getDest());
-
-	for(int i = 8; i < length; i += 8){
-		
-		std::vector<Value *> args = {nullInt};
-		
-		Value *gepSrc = builder.CreateGEP(I8Type, MI->getSource(), args);
-		Value *gepDst = builder.CreateGEP(I8Type, MI->getDest(), args);
-		
-		Value *loadVal = builder.CreateLoad(I64Type, gepSrc);
-		builder.CreateStore(loadVal, gepDst);
-
-		args.pop_back();
-		args.push_back(Constant::getIntegerValue(I64Type, APInt(64, i + 8)));
-	}
-	promoted.push_back(MI);
-
-	return true;
-
-}
-
-bool promote3xI642(MemMoveInst *MI, SmallVector<llvm::MemIntrinsic *, 8> &promoted)
+bool promoteMemMove(MemMoveInst *MI, SmallVector<llvm::MemIntrinsic *, 8> &promoted, uint64_t length)
 {
-	Type *I64Type = Type::getInt64Ty(MI->getContext());
-	Type *I32Type = Type::getInt32Ty(MI->getContext());
-	Type *I8Type = Type::getInt8Ty(MI->getContext());
-	auto *nullInt = Constant::getNullValue(I64Type);
-	std::vector<Value *> args = {nullInt};
-	IRBuilder<> builder(MI);
-
-	Value *promote3xI64_load0 = builder.CreateLoad(I64Type, MI->getSource());
-	builder.CreateStore(promote3xI64_load0, MI->getDest());
-	args.pop_back();
-	args.push_back(Constant::getIntegerValue(I64Type, APInt(64, 8)));
-
-	Value *promoteS3xI64_srcgep1 = builder.CreateGEP(I8Type, MI->getSource(), args);
-	Value *promote3xI64_load1 = builder.CreateLoad(I64Type, promoteS3xI64_srcgep1);
-	Value *promote3xI64_dstgep1 = builder.CreateGEP(I8Type, MI->getDest(), args);
-	builder.CreateStore(promote3xI64_load1, promote3xI64_dstgep1);
-	args.pop_back();
-	args.push_back(Constant::getIntegerValue(I64Type, APInt(64, 16)));
-
-	Value *promoteS3xI64_srcgep2 = builder.CreateGEP(I8Type, MI->getSource(), args);
-	Value *promote3xI64_load2 = builder.CreateLoad(I64Type, promoteS3xI64_srcgep2);
-	Value *promoteS3xI64_dstgep2 = builder.CreateGEP(I8Type, MI->getDest(), args);
-	builder.CreateStore(promote3xI64_load2, promoteS3xI64_dstgep2, "promote3xI64_store");
-
-	promoted.push_back(MI);
-	return true;
-}
-
-
-bool isSpecial2(MemMoveInst *MI, SmallVector<llvm::MemIntrinsic *, 8> &promoted)
-{
-	auto *constLength = llvm::dyn_cast<llvm::ConstantInt>(MI->getLength());
-
-	switch (constLength->getZExtValue()) {
-	case 24:
-		promote3xI642(MI, promoted);
-		return true;
-	default:
+	/* Leave large constant memmoves to IntrinsicLoweringPass / FN_Memmove. */
+	if (length > 256)
 		return false;
-	}
-	return false;
-}
 
+	if (length == 0) {
+		promoted.push_back(MI);
+		return true;
+	}
+
+	IRBuilder<> builder(MI);
+	LLVMContext &ctx = MI->getContext();
+	Type *I64Type = Type::getInt64Ty(ctx);
+	Type *I8Type = Type::getInt8Ty(ctx);
+
+	uint64_t srcAlign = MI->getSourceAlign().valueOrOne().value();
+	uint64_t dstAlign = MI->getDestAlign().valueOrOne().value();
+	uint64_t align = std::min(srcAlign, dstAlign);
+	uint64_t step = align >= 8 ? 8 : (align >= 4 ? 4 : (align >= 2 ? 2 : 1));
+	Type *StepTy = IntegerType::get(ctx, step * 8);
+
+	/* Load the entire source range before issuing any stores so overlapping
+	 * src/dst ranges preserve exact memmove semantics, and never access
+	 * beyond `length` bytes. */
+	SmallVector<std::pair<uint64_t, Value *>, 32> loaded;
+	uint64_t i = 0;
+	for (; i + step <= length; i += step) {
+		Value *offset = ConstantInt::get(I64Type, i);
+		Value *gepSrc = builder.CreateInBoundsGEP(I8Type, MI->getSource(), offset, "memmove.src");
+		Value *val = builder.CreateLoad(StepTy, gepSrc, "memmove.load");
+		loaded.emplace_back(i, val);
+	}
+	for (; i < length; ++i) {
+		Value *offset = ConstantInt::get(I64Type, i);
+		Value *gepSrc = builder.CreateInBoundsGEP(I8Type, MI->getSource(), offset, "memmove.src");
+		Value *val = builder.CreateLoad(I8Type, gepSrc, "memmove.load");
+		loaded.emplace_back(i, val);
+	}
+
+	for (const auto &[off, val] : loaded) {
+		Value *offset = ConstantInt::get(I64Type, off);
+		Value *gepDst = builder.CreateInBoundsGEP(I8Type, MI->getDest(), offset, "memmove.dst");
+		builder.CreateStore(val, gepDst);
+	}
+
+	promoted.push_back(MI);
+	return true;
+}
 
 auto PromoteMemMove::run(Function &F, FunctionAnalysisManager &FAM) -> PreservedAnalyses
 {
-	int promotecount = 0;
-	int potentialpromote = 0;
 	auto modified = false;
-	int gep_edge_cases = 0;
-
 	SmallVector<llvm::MemIntrinsic *, 8> promoted;
 
 	for (auto &I : instructions(F)) {
 		if (auto *MI = dyn_cast<MemMoveInst>(&I)) {
-			if (isa<Constant>(MI->getLength())){
-					auto *constLength = llvm::dyn_cast<llvm::ConstantInt>(MI->getLength());
-					//errs() << "Promoting MemMove of length: " << constLength->getZExtValue() << "\n";
-					promoteMemMove(MI, promoted, constLength->getZExtValue());
+			if (auto *constLength = dyn_cast<ConstantInt>(MI->getLength())) {
+				if (promoteMemMove(MI, promoted, constLength->getZExtValue()))
 					modified = true;
-				}
-			} 
-		
+			}
+		}
 	}
 	removePromoted3(promoted);
 	return modified ? PreservedAnalyses::none() : PreservedAnalyses::all();
