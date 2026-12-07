@@ -1656,6 +1656,89 @@ void Interpreter::visitLoadInst(LoadInst &I)
 	auto deps = makeEventDeps(getDataDeps(thr.id, I.getPointerOperand()), nullptr,
 				  getCtrlDeps(thr.id), getAddrPoDeps(thr.id), nullptr);
 
+	/* Split non-atomic loads wider than 8 bytes (e.g. i128, vectors) or crossing an
+	 * 8-byte word boundary into power-of-2 word-bounded sub-loads so MIXER coherence
+	 * tracking stays within single 8-byte words and i128 values are not truncated. */
+	const size_t totalBytes = size;
+	const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(ptr);
+	if (!I.isAtomic() && (totalBytes > 8 || ((baseAddr & 7) + totalBytes > 8)) &&
+	    totalBytes <= 64) {
+		uint8_t buf[64] = {};
+		size_t off = 0;
+		while (off < totalBytes) {
+			uintptr_t cur = baseAddr + off;
+			size_t room = 8 - (cur & 7);
+			size_t rem = totalBytes - off;
+			size_t chunk = std::min(room, rem);
+			if (chunk >= 8 && (cur & 7) == 0)
+				chunk = 8;
+			else if (chunk >= 4 && (cur & 3) == 0)
+				chunk = 4;
+			else if (chunk >= 2 && (cur & 1) == 0)
+				chunk = 2;
+			else
+				chunk = 1;
+			auto chunkVal = CALL_DRIVER_RESET_IF_NONE(
+				handleLoad,
+				ReadLabel::create(currPos(), I.getOrdering(),
+						  reinterpret_cast<void *>(cur), ASize(chunk),
+						  AType::Unsigned, GET_DEPS(deps)));
+			if (!chunkVal.has_value())
+				return;
+			uint64_t v = chunkVal->get();
+			std::memcpy(buf + off, &v, chunk);
+			off += chunk;
+		}
+		updateDataDeps(thr.id, &I, currPos());
+		updateAddrPoDeps(thr.id, I.getPointerOperand());
+		GenericValue res;
+		if (auto *iTyp = dyn_cast<IntegerType>(typ)) {
+			APInt full(iTyp->getBitWidth(), 0);
+			for (size_t j = 0; j < totalBytes; ++j)
+				full |= APInt(iTyp->getBitWidth(), buf[j]) << (j * 8);
+			res.IntVal = full;
+		} else if (typ->isPointerTy()) {
+			uintptr_t p = 0;
+			std::memcpy(&p, buf, std::min(totalBytes, sizeof(p)));
+			res.PointerVal = reinterpret_cast<void *>(p);
+		} else if (typ->isFloatTy()) {
+			std::memcpy(&res.FloatVal, buf, sizeof(float));
+		} else if (typ->isDoubleTy()) {
+			std::memcpy(&res.DoubleVal, buf, sizeof(double));
+		} else if (auto *vTyp = dyn_cast<FixedVectorType>(typ)) {
+			Type *eTy = vTyp->getElementType();
+			size_t eBytes = getTypeSize(eTy);
+			unsigned numElems = vTyp->getNumElements();
+			res.AggregateVal.resize(numElems);
+			for (unsigned e = 0; e < numElems; ++e) {
+				size_t eOff = e * eBytes;
+				if (auto *eiTy = dyn_cast<IntegerType>(eTy)) {
+					APInt ev(eiTy->getBitWidth(), 0);
+					for (size_t j = 0; j < eBytes; ++j)
+						ev |= APInt(eiTy->getBitWidth(), buf[eOff + j])
+						      << (j * 8);
+					res.AggregateVal[e].IntVal = ev;
+				} else if (eTy->isFloatTy()) {
+					std::memcpy(&res.AggregateVal[e].FloatVal, buf + eOff,
+						    sizeof(float));
+				} else if (eTy->isDoubleTy()) {
+					std::memcpy(&res.AggregateVal[e].DoubleVal, buf + eOff,
+						    sizeof(double));
+				} else if (eTy->isPointerTy()) {
+					uintptr_t p = 0;
+					std::memcpy(&p, buf + eOff, std::min(eBytes, sizeof(p)));
+					res.AggregateVal[e].PointerVal = reinterpret_cast<void *>(p);
+				}
+			}
+		} else {
+			uint64_t p = 0;
+			std::memcpy(&p, buf, std::min(totalBytes, sizeof(p)));
+			res.PointerVal = reinterpret_cast<void *>(p);
+		}
+		SetValue(&I, res, ECStack().back());
+		return;
+	}
+
 	/* ... and then the driver will provide the appropriate value */
 #define IMPLEMENT_READ_VISIT(__kind)                                                               \
 	case EventLabel::EventLabelKind::EL_##__kind: {                                            \
@@ -1705,6 +1788,75 @@ void Interpreter::visitStoreInst(StoreInst &I)
 	auto deps = makeEventDeps(getDataDeps(thr.id, I.getPointerOperand()),
 				  getDataDeps(thr.id, I.getOperand(0)), getCtrlDeps(thr.id),
 				  getAddrPoDeps(thr.id), nullptr);
+
+	/* Split non-atomic stores wider than 8 bytes or crossing an 8-byte word boundary. */
+	const size_t totalBytes = asize;
+	const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(ptr);
+	if (!I.isAtomic() && (totalBytes > 8 || ((baseAddr & 7) + totalBytes > 8)) &&
+	    totalBytes <= 64) {
+		uint8_t buf[64] = {};
+		if (auto *iTyp = dyn_cast<IntegerType>(typ)) {
+			for (size_t j = 0; j < totalBytes; ++j)
+				buf[j] = static_cast<uint8_t>(
+					val.IntVal.extractBitsAsZExtValue(8, j * 8));
+		} else if (typ->isPointerTy()) {
+			uintptr_t p = reinterpret_cast<uintptr_t>(val.PointerVal);
+			std::memcpy(buf, &p, std::min(totalBytes, sizeof(p)));
+		} else if (typ->isFloatTy()) {
+			std::memcpy(buf, &val.FloatVal, sizeof(float));
+		} else if (typ->isDoubleTy()) {
+			std::memcpy(buf, &val.DoubleVal, sizeof(double));
+		} else if (auto *vTyp = dyn_cast<FixedVectorType>(typ)) {
+			Type *eTy = vTyp->getElementType();
+			size_t eBytes = getTypeSize(eTy);
+			unsigned numElems = vTyp->getNumElements();
+			for (unsigned e = 0; e < numElems && e < val.AggregateVal.size(); ++e) {
+				size_t eOff = e * eBytes;
+				if (eTy->isIntegerTy()) {
+					for (size_t j = 0; j < eBytes; ++j)
+						buf[eOff + j] = static_cast<uint8_t>(
+							val.AggregateVal[e]
+								.IntVal.extractBitsAsZExtValue(
+									8, j * 8));
+				} else if (eTy->isFloatTy()) {
+					std::memcpy(buf + eOff, &val.AggregateVal[e].FloatVal,
+						    sizeof(float));
+				} else if (eTy->isDoubleTy()) {
+					std::memcpy(buf + eOff, &val.AggregateVal[e].DoubleVal,
+						    sizeof(double));
+				} else if (eTy->isPointerTy()) {
+					uintptr_t p = reinterpret_cast<uintptr_t>(
+						val.AggregateVal[e].PointerVal);
+					std::memcpy(buf + eOff, &p, std::min(eBytes, sizeof(p)));
+				}
+			}
+		}
+		size_t off = 0;
+		while (off < totalBytes) {
+			uintptr_t cur = baseAddr + off;
+			size_t room = 8 - (cur & 7);
+			size_t rem = totalBytes - off;
+			size_t chunk = std::min(room, rem);
+			if (chunk >= 8 && (cur & 7) == 0)
+				chunk = 8;
+			else if (chunk >= 4 && (cur & 3) == 0)
+				chunk = 4;
+			else if (chunk >= 2 && (cur & 1) == 0)
+				chunk = 2;
+			else
+				chunk = 1;
+			uint64_t v = 0;
+			std::memcpy(&v, buf + off, chunk);
+			CALL_DRIVER(handleStore,
+				    WriteLabel::create(currPos(), I.getOrdering(),
+						       reinterpret_cast<void *>(cur), ASize(chunk),
+						       AType::Unsigned, SVal(v), getWriteAttr(I),
+						       GET_DEPS(deps)));
+			off += chunk;
+		}
+		updateAddrPoDeps(getCurThr().id, I.getPointerOperand());
+		return;
+	}
 
 	/* Inform the Driver about the newly interpreter store */
 	CALL_DRIVER(handleStore,
@@ -1876,11 +2028,11 @@ void Interpreter::visitAtomicRMWInst(AtomicRMWInst &I)
 	auto size = getTypeSize(typ);
 	auto atyp = TYPE_TO_ATYPE(typ);
 
-	BUG_ON(!typ->isIntegerTy());
+	BUG_ON(!typ->isIntegerTy() && !typ->isPointerTy());
 
 	if (thr.tls.count(ptr)) {
 		GenericValue oldVal = thr.tls[ptr];
-		/* Reconstruct full-width integer from byte entries (see visitLoadInst) */
+		/* Reconstruct full-width integer or pointer from byte entries (see visitLoadInst) */
 		if (typ->isIntegerTy() && oldVal.IntVal.getBitWidth() < typ->getIntegerBitWidth()) {
 			unsigned expected = typ->getIntegerBitWidth();
 			char *base = reinterpret_cast<char *>(ptr);
@@ -1891,6 +2043,16 @@ void Interpreter::visitAtomicRMWInst(AtomicRMWInst &I)
 					fullVal |= APInt(expected, it->second.IntVal.getZExtValue()) << (j * 8);
 			}
 			oldVal.IntVal = fullVal;
+		} else if (typ->isPointerTy() && oldVal.IntVal.getBitWidth() == 8) {
+			unsigned bytes = getDataLayout().getPointerSize();
+			char *base = reinterpret_cast<char *>(ptr);
+			uint64_t ptrVal = 0;
+			for (unsigned j = 0; j < bytes; ++j) {
+				auto it = thr.tls.find(base + j);
+				if (it != thr.tls.end())
+					ptrVal |= (uint64_t)it->second.IntVal.getZExtValue() << (j * 8);
+			}
+			oldVal.PointerVal = reinterpret_cast<void *>(ptrVal);
 		}
 		auto newVal = executeAtomicRMWOperation(GV_TO_SVAL(oldVal, typ), val, size,
 							I.getOperation());
@@ -3374,9 +3536,29 @@ void Interpreter::callThreadSelf(Function *F, const std::vector<GenericValue> &A
 	return;
 }
 
+static constexpr int NOOP_THREAD_TID = 0x7FFF0000;
+
 void Interpreter::callThreadCreate(Function *F, const std::vector<GenericValue> &ArgVals,
 				   const std::unique_ptr<EventDeps> &specialDeps)
 {
+	/* If any caller on the stack matches --noop-threads (e.g. a daemon
+	 * thread's spawn site), skip creating a GenMC thread altogether and
+	 * return a sentinel TID handled by callThreadJoin. */
+	if (driver && !driver->getConf()->noopThreads.empty()) {
+		for (const auto &frame : ECStack()) {
+			if (!frame.CurFunction)
+				continue;
+			auto dem = llvm::demangle(frame.CurFunction->getName().str());
+			for (const auto &pat : driver->getConf()->noopThreads) {
+				if (dem.find(pat) != std::string::npos) {
+					Type *typ = F->getReturnType();
+					returnValueToCaller(typ, INT_TO_GV(typ, NOOP_THREAD_TID));
+					return;
+				}
+			}
+		}
+	}
+
 	Function *calledFun = (Function *)GVTOP(ArgVals[1]);
 	ExecutionContext SF;
 	GenericValue val, result;
@@ -3419,6 +3601,11 @@ void Interpreter::callThreadCreateSymmetric(Function *F, const std::vector<Gener
 void Interpreter::callThreadJoin(Function *F, const std::vector<GenericValue> &ArgVals,
 				 const std::unique_ptr<EventDeps> &specialDeps)
 {
+	if (ArgVals[0].IntVal.getLimitedValue() == NOOP_THREAD_TID) {
+		returnValueToCaller(F->getReturnType(),
+				    SVAL_TO_GV(SVal(0), F->getReturnType()));
+		return;
+	}
 	auto deps = makeEventDeps(nullptr, nullptr, getCtrlDeps(getCurThr().id),
 				  getAddrPoDeps(getCurThr().id), nullptr);
 	auto result = CALL_DRIVER_RESET_IF_NONE(
@@ -5226,6 +5413,360 @@ void Interpreter::callSha256Compress(Function *F, const std::vector<GenericValue
 	}
 }
 
+static void blake3CompressPre(uint32_t state[16], const uint32_t cv[8], const uint8_t block[64],
+			      uint8_t blockLen, uint64_t counter, uint8_t flags)
+{
+	static constexpr uint32_t IV[8] = {
+		0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+		0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+	};
+	static constexpr uint8_t MSG_SCHEDULE[7][16] = {
+		{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+		{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+		{3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+		{10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+		{12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+		{9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+		{11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+	};
+	auto rotr = [](uint32_t x, unsigned n) -> uint32_t { return (x >> n) | (x << (32 - n)); };
+	auto g = [&](size_t a, size_t b, size_t c, size_t d, uint32_t mx, uint32_t my) {
+		state[a] = state[a] + state[b] + mx;
+		state[d] = rotr(state[d] ^ state[a], 16);
+		state[c] = state[c] + state[d];
+		state[b] = rotr(state[b] ^ state[c], 12);
+		state[a] = state[a] + state[b] + my;
+		state[d] = rotr(state[d] ^ state[a], 8);
+		state[c] = state[c] + state[d];
+		state[b] = rotr(state[b] ^ state[c], 7);
+	};
+
+	uint32_t m[16];
+	for (size_t i = 0; i < 16; ++i) {
+		m[i] = (uint32_t)block[i * 4] | ((uint32_t)block[i * 4 + 1] << 8) |
+		       ((uint32_t)block[i * 4 + 2] << 16) | ((uint32_t)block[i * 4 + 3] << 24);
+	}
+	for (size_t i = 0; i < 8; ++i)
+		state[i] = cv[i];
+	state[8] = IV[0];
+	state[9] = IV[1];
+	state[10] = IV[2];
+	state[11] = IV[3];
+	state[12] = (uint32_t)counter;
+	state[13] = (uint32_t)(counter >> 32);
+	state[14] = (uint32_t)blockLen;
+	state[15] = (uint32_t)flags;
+
+	for (size_t r = 0; r < 7; ++r) {
+		const uint8_t *s = MSG_SCHEDULE[r];
+		g(0, 4, 8, 12, m[s[0]], m[s[1]]);
+		g(1, 5, 9, 13, m[s[2]], m[s[3]]);
+		g(2, 6, 10, 14, m[s[4]], m[s[5]]);
+		g(3, 7, 11, 15, m[s[6]], m[s[7]]);
+		g(0, 5, 10, 15, m[s[8]], m[s[9]]);
+		g(1, 6, 11, 12, m[s[10]], m[s[11]]);
+		g(2, 7, 8, 13, m[s[12]], m[s[13]]);
+		g(3, 4, 9, 14, m[s[14]], m[s[15]]);
+	}
+}
+
+void Interpreter::callBlake3CompressInPlace(Function *F, const std::vector<GenericValue> &ArgVals,
+					    const std::unique_ptr<EventDeps> &specialDeps)
+{
+	auto *cvPtr = (char *)GVTOP(ArgVals[0]);
+	auto *blockPtr = (char *)GVTOP(ArgVals[1]);
+	uint8_t blockLen = (uint8_t)ArgVals[2].IntVal.getZExtValue();
+	uint64_t counter = (uint64_t)ArgVals[3].IntVal.getZExtValue();
+	uint8_t flags = (uint8_t)ArgVals[4].IntVal.getZExtValue();
+
+	uint32_t cv[8];
+	for (size_t i = 0; i < 8; ++i) {
+		auto val = CALL_DRIVER(handleLoad,
+				       ReadLabel::create(currPos(), AtomicOrdering::NotAtomic,
+							 cvPtr + i * 4, ASize(4), AType::Unsigned,
+							 GET_DEPS(specialDeps)));
+		if (!val.has_value())
+			return;
+		cv[i] = (uint32_t)val.value().get();
+	}
+
+	uint8_t blk[64];
+	uintptr_t blkBase = reinterpret_cast<uintptr_t>(blockPtr);
+	for (size_t off = 0; off < 64;) {
+		uintptr_t cur = blkBase + off;
+		size_t room = 8 - (cur & 7);
+		size_t rem = 64 - off;
+		size_t chunk = std::min(room, rem);
+		chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+		      : (chunk >= 4 && (cur & 3) == 0) ? 4
+		      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+		auto val = CALL_DRIVER(handleLoad,
+				       ReadLabel::create(currPos(), AtomicOrdering::NotAtomic,
+							 reinterpret_cast<void *>(cur),
+							 ASize(chunk), AType::Unsigned,
+							 GET_DEPS(specialDeps)));
+		if (!val.has_value())
+			return;
+		uint64_t v = val.value().get();
+		std::memcpy(blk + off, &v, chunk);
+		off += chunk;
+	}
+
+	uint32_t state[16];
+	blake3CompressPre(state, cv, blk, blockLen, counter, flags);
+	for (size_t i = 0; i < 8; ++i)
+		cv[i] = state[i] ^ state[i + 8];
+
+	for (size_t i = 0; i < 8; ++i) {
+		CALL_DRIVER(handleStore,
+			    WriteLabel::create(currPos(), AtomicOrdering::NotAtomic,
+					       cvPtr + i * 4, ASize(4), AType::Unsigned,
+					       SVal(cv[i]), GET_DEPS(specialDeps)));
+	}
+}
+
+void Interpreter::callBlake3CompressXof(Function *F, const std::vector<GenericValue> &ArgVals,
+					const std::unique_ptr<EventDeps> &specialDeps)
+{
+	auto *outPtr = (char *)GVTOP(ArgVals[0]);
+	auto *cvPtr = (char *)GVTOP(ArgVals[1]);
+	auto *blockPtr = (char *)GVTOP(ArgVals[2]);
+	uint8_t blockLen = (uint8_t)ArgVals[3].IntVal.getZExtValue();
+	uint64_t counter = (uint64_t)ArgVals[4].IntVal.getZExtValue();
+	uint8_t flags = (uint8_t)ArgVals[5].IntVal.getZExtValue();
+
+	uint32_t cv[8];
+	for (size_t i = 0; i < 8; ++i) {
+		auto val = CALL_DRIVER(handleLoad,
+				       ReadLabel::create(currPos(), AtomicOrdering::NotAtomic,
+							 cvPtr + i * 4, ASize(4), AType::Unsigned,
+							 GET_DEPS(specialDeps)));
+		if (!val.has_value())
+			return;
+		cv[i] = (uint32_t)val.value().get();
+	}
+
+	uint8_t blk[64];
+	uintptr_t blkBase = reinterpret_cast<uintptr_t>(blockPtr);
+	for (size_t off = 0; off < 64;) {
+		uintptr_t cur = blkBase + off;
+		size_t room = 8 - (cur & 7);
+		size_t rem = 64 - off;
+		size_t chunk = std::min(room, rem);
+		chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+		      : (chunk >= 4 && (cur & 3) == 0) ? 4
+		      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+		auto val = CALL_DRIVER(handleLoad,
+				       ReadLabel::create(currPos(), AtomicOrdering::NotAtomic,
+							 reinterpret_cast<void *>(cur),
+							 ASize(chunk), AType::Unsigned,
+							 GET_DEPS(specialDeps)));
+		if (!val.has_value())
+			return;
+		uint64_t v = val.value().get();
+		std::memcpy(blk + off, &v, chunk);
+		off += chunk;
+	}
+
+	uint32_t state[16];
+	blake3CompressPre(state, cv, blk, blockLen, counter, flags);
+	for (size_t i = 0; i < 8; ++i) {
+		state[i] ^= state[i + 8];
+		state[i + 8] ^= cv[i];
+	}
+
+	uint8_t out[64];
+	for (size_t i = 0; i < 16; ++i) {
+		out[i * 4] = (uint8_t)(state[i] & 0xFFu);
+		out[i * 4 + 1] = (uint8_t)((state[i] >> 8) & 0xFFu);
+		out[i * 4 + 2] = (uint8_t)((state[i] >> 16) & 0xFFu);
+		out[i * 4 + 3] = (uint8_t)((state[i] >> 24) & 0xFFu);
+	}
+
+	uintptr_t outBase = reinterpret_cast<uintptr_t>(outPtr);
+	for (size_t off = 0; off < 64;) {
+		uintptr_t cur = outBase + off;
+		size_t room = 8 - (cur & 7);
+		size_t rem = 64 - off;
+		size_t chunk = std::min(room, rem);
+		chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+		      : (chunk >= 4 && (cur & 3) == 0) ? 4
+		      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+		uint64_t v = 0;
+		std::memcpy(&v, out + off, chunk);
+		CALL_DRIVER(handleStore,
+			    WriteLabel::create(currPos(), AtomicOrdering::NotAtomic,
+					       reinterpret_cast<void *>(cur), ASize(chunk),
+					       AType::Unsigned, SVal(v), GET_DEPS(specialDeps)));
+		off += chunk;
+	}
+}
+
+static const uint8_t (*getGf256MulTable())[256]
+{
+	static uint8_t table[256][256];
+	static bool init = false;
+	if (!init) {
+		uint8_t logTable[256] = {};
+		uint8_t expTable[510] = {};
+		unsigned b = 1;
+		for (unsigned log = 0; log < 255; ++log) {
+			logTable[b] = (uint8_t)log;
+			b <<= 1;
+			if (b >= 256)
+				b = (b - 256) ^ 29u;
+		}
+		for (unsigned i = 1; i < 256; ++i) {
+			unsigned l = logTable[i];
+			expTable[l] = (uint8_t)i;
+			expTable[l + 255] = (uint8_t)i;
+		}
+		for (unsigned a = 0; a < 256; ++a) {
+			for (unsigned c = 0; c < 256; ++c) {
+				table[a][c] = (a == 0 || c == 0)
+						      ? 0
+						      : expTable[(unsigned)logTable[a] +
+								 (unsigned)logTable[c]];
+			}
+		}
+		init = true;
+	}
+	return table;
+}
+
+void Interpreter::callGf256MulSlice(Function *F, const std::vector<GenericValue> &ArgVals,
+				     const std::unique_ptr<EventDeps> &specialDeps)
+{
+	uint8_t coeff = (uint8_t)ArgVals[0].IntVal.getZExtValue();
+	uintptr_t inBase = reinterpret_cast<uintptr_t>(GVTOP(ArgVals[1]));
+	size_t inLen = (size_t)ArgVals[2].IntVal.getZExtValue();
+	uintptr_t outBase = reinterpret_cast<uintptr_t>(GVTOP(ArgVals[3]));
+	size_t outLen = (size_t)ArgVals[4].IntVal.getZExtValue();
+	BUG_ON(inLen != outLen);
+	if (inLen == 0)
+		return;
+
+	std::vector<uint8_t> outBuf(inLen, 0);
+	if (coeff != 0) {
+		std::vector<uint8_t> inBuf(inLen);
+		for (size_t off = 0; off < inLen;) {
+			uintptr_t cur = inBase + off;
+			size_t room = 8 - (cur & 7);
+			size_t rem = inLen - off;
+			size_t chunk = std::min(room, rem);
+			chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+			      : (chunk >= 4 && (cur & 3) == 0) ? 4
+			      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+			auto val = CALL_DRIVER(handleLoad,
+					       ReadLabel::create(currPos(), AtomicOrdering::NotAtomic,
+								 reinterpret_cast<void *>(cur),
+								 ASize(chunk), AType::Unsigned,
+								 GET_DEPS(specialDeps)));
+			if (!val.has_value())
+				return;
+			uint64_t v = val.value().get();
+			std::memcpy(inBuf.data() + off, &v, chunk);
+			off += chunk;
+		}
+		const uint8_t *row = getGf256MulTable()[coeff];
+		for (size_t i = 0; i < inLen; ++i)
+			outBuf[i] = row[inBuf[i]];
+	}
+
+	for (size_t off = 0; off < inLen;) {
+		uintptr_t cur = outBase + off;
+		size_t room = 8 - (cur & 7);
+		size_t rem = inLen - off;
+		size_t chunk = std::min(room, rem);
+		chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+		      : (chunk >= 4 && (cur & 3) == 0) ? 4
+		      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+		uint64_t v = 0;
+		std::memcpy(&v, outBuf.data() + off, chunk);
+		CALL_DRIVER(handleStore,
+			    WriteLabel::create(currPos(), AtomicOrdering::NotAtomic,
+					       reinterpret_cast<void *>(cur), ASize(chunk),
+					       AType::Unsigned, SVal(v), GET_DEPS(specialDeps)));
+		off += chunk;
+	}
+}
+
+void Interpreter::callGf256MulSliceXor(Function *F, const std::vector<GenericValue> &ArgVals,
+					const std::unique_ptr<EventDeps> &specialDeps)
+{
+	uint8_t coeff = (uint8_t)ArgVals[0].IntVal.getZExtValue();
+	uintptr_t inBase = reinterpret_cast<uintptr_t>(GVTOP(ArgVals[1]));
+	size_t inLen = (size_t)ArgVals[2].IntVal.getZExtValue();
+	uintptr_t outBase = reinterpret_cast<uintptr_t>(GVTOP(ArgVals[3]));
+	size_t outLen = (size_t)ArgVals[4].IntVal.getZExtValue();
+	BUG_ON(inLen != outLen);
+	if (inLen == 0 || coeff == 0)
+		return;
+
+	std::vector<uint8_t> inBuf(inLen);
+	for (size_t off = 0; off < inLen;) {
+		uintptr_t cur = inBase + off;
+		size_t room = 8 - (cur & 7);
+		size_t rem = inLen - off;
+		size_t chunk = std::min(room, rem);
+		chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+		      : (chunk >= 4 && (cur & 3) == 0) ? 4
+		      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+		auto val = CALL_DRIVER(handleLoad,
+				       ReadLabel::create(currPos(), AtomicOrdering::NotAtomic,
+							 reinterpret_cast<void *>(cur),
+							 ASize(chunk), AType::Unsigned,
+							 GET_DEPS(specialDeps)));
+		if (!val.has_value())
+			return;
+		uint64_t v = val.value().get();
+		std::memcpy(inBuf.data() + off, &v, chunk);
+		off += chunk;
+	}
+
+	std::vector<uint8_t> outBuf(inLen);
+	for (size_t off = 0; off < inLen;) {
+		uintptr_t cur = outBase + off;
+		size_t room = 8 - (cur & 7);
+		size_t rem = inLen - off;
+		size_t chunk = std::min(room, rem);
+		chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+		      : (chunk >= 4 && (cur & 3) == 0) ? 4
+		      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+		auto val = CALL_DRIVER(handleLoad,
+				       ReadLabel::create(currPos(), AtomicOrdering::NotAtomic,
+							 reinterpret_cast<void *>(cur),
+							 ASize(chunk), AType::Unsigned,
+							 GET_DEPS(specialDeps)));
+		if (!val.has_value())
+			return;
+		uint64_t v = val.value().get();
+		std::memcpy(outBuf.data() + off, &v, chunk);
+		off += chunk;
+	}
+
+	const uint8_t *row = getGf256MulTable()[coeff];
+	for (size_t i = 0; i < inLen; ++i)
+		outBuf[i] ^= row[inBuf[i]];
+
+	for (size_t off = 0; off < inLen;) {
+		uintptr_t cur = outBase + off;
+		size_t room = 8 - (cur & 7);
+		size_t rem = inLen - off;
+		size_t chunk = std::min(room, rem);
+		chunk = (chunk >= 8 && (cur & 7) == 0) ? 8
+		      : (chunk >= 4 && (cur & 3) == 0) ? 4
+		      : (chunk >= 2 && (cur & 1) == 0) ? 2 : 1;
+		uint64_t v = 0;
+		std::memcpy(&v, outBuf.data() + off, chunk);
+		CALL_DRIVER(handleStore,
+			    WriteLabel::create(currPos(), AtomicOrdering::NotAtomic,
+					       reinterpret_cast<void *>(cur), ASize(chunk),
+					       AType::Unsigned, SVal(v), GET_DEPS(specialDeps)));
+		off += chunk;
+	}
+}
+
 bool isInternalCall(Function *F) { return internalFunNames.count(F->getName().str()); }
 
 bool isInvalidRecCall(InternalFunctions fCode, const std::vector<GenericValue> &ArgVals)
@@ -5310,6 +5851,10 @@ void Interpreter::callInternalFunction(Function *F, const std::vector<GenericVal
 		CALL_INTERNAL_FUNCTION(Memmove);
 		CALL_INTERNAL_FUNCTION(Memset);
 		CALL_INTERNAL_FUNCTION(Sha256Compress);
+		CALL_INTERNAL_FUNCTION(Blake3CompressInPlace);
+		CALL_INTERNAL_FUNCTION(Blake3CompressXof);
+		CALL_INTERNAL_FUNCTION(Gf256MulSlice);
+		CALL_INTERNAL_FUNCTION(Gf256MulSliceXor);
 	default:
 		BUG();
 		break;

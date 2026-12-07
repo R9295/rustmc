@@ -23,8 +23,14 @@ run_genmc_discover() {
 
   local extra_flags=()
   if [ -n "${RUSTMC_EXTRA_GENMC_FLAGS:-}" ]; then
-    # shellcheck disable=SC2206
-    extra_flags=(${RUSTMC_EXTRA_GENMC_FLAGS})
+    if [[ "${RUSTMC_EXTRA_GENMC_FLAGS}" == *$'\n'* ]]; then
+      while IFS= read -r line; do
+        [ -n "$line" ] && extra_flags+=("$line")
+      done <<< "${RUSTMC_EXTRA_GENMC_FLAGS}"
+    else
+      # shellcheck disable=SC2206
+      extra_flags=(${RUSTMC_EXTRA_GENMC_FLAGS})
+    fi
   fi
 
   local rc=0

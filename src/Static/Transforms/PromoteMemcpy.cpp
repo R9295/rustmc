@@ -47,45 +47,48 @@ void removePromoted(std::ranges::input_range auto &&promoted)
 
 auto promoteI64Memset(MemSetInst *MI, SmallVector<llvm::MemIntrinsic *> &promoted)
 {
-
 	Type *I64Type = Type::getInt64Ty(MI->getContext());
-	Type *I32Type = Type::getInt32Ty(MI->getContext());
 	Type *I8Type = Type::getInt8Ty(MI->getContext());
-	auto *nullInt = Constant::getNullValue(I64Type);
-	std::vector<Value *> args = {nullInt};
 	IRBuilder<> builder(MI);
 
 	auto *dst = MI->getDest();
-
-	auto *argVal = MI->getValue();
-
 	auto *memset_val = MI->getArgOperand(1);
 
-	if (auto *memset_val_const = dyn_cast<ConstantInt>(memset_val)) {
-		if (auto *memset_length_const = dyn_cast<ConstantInt>(MI->getLength())) {
-
-			for (uint64_t i = 0; i < memset_length_const->getZExtValue(); i++) {
-				Value *offset = ConstantInt::get(I64Type, i);
-				Value *addr = builder.CreateInBoundsGEP(
-					builder.getInt8Ty(), dst, offset, "memset.gep");
-				builder.CreateStore(memset_val_const, dst);
-			}
-		} else {
-			return false;
-		}
-
-		
-	} else {
+	auto *memset_val_const = dyn_cast<ConstantInt>(memset_val);
+	auto *memset_length_const = dyn_cast<ConstantInt>(MI->getLength());
+	if (!memset_val_const || !memset_length_const)
 		return false;
+
+	uint64_t len = memset_length_const->getZExtValue();
+	uint64_t align = MI->getDestAlign().valueOrOne().value();
+	uint64_t step = align >= 8 ? 8 : (align >= 4 ? 4 : (align >= 2 ? 2 : 1));
+	uint64_t byteVal = memset_val_const->getZExtValue() & 0xFFULL;
+	uint64_t splat = 0;
+	for (uint64_t k = 0; k < step; ++k)
+		splat |= (byteVal << (k * 8));
+
+	Type *StepTy = IntegerType::get(MI->getContext(), step * 8);
+	Value *StepVal = ConstantInt::get(StepTy, splat);
+
+	uint64_t i = 0;
+	for (; i + step <= len; i += step) {
+		Value *offset = ConstantInt::get(I64Type, i);
+		Value *addr = builder.CreateInBoundsGEP(I8Type, dst, offset, "memset.gep");
+		builder.CreateStore(StepVal, addr);
 	}
-	promoted.push_back(MI); // Maybe move this to the end of the function?
+	for (; i < len; ++i) {
+		Value *offset = ConstantInt::get(I64Type, i);
+		Value *addr = builder.CreateInBoundsGEP(I8Type, dst, offset, "memset.gep");
+		builder.CreateStore(memset_val_const, addr);
+	}
+
+	promoted.push_back(MI);
 	return true;
 }
 
 void convertMemcpyWithDebugInfo(MemCpyInst *MemCpyToConvert, VarFieldInfo TypeInfo,
 				SmallVector<llvm::MemIntrinsic *> &promoted)
 {
-	bool trailingGap = false;
 	std::vector<std::pair<uint64_t, uint64_t>> uninitialisedFields;
 
 	IRBuilder<> builder(MemCpyToConvert);
@@ -93,42 +96,45 @@ void convertMemcpyWithDebugInfo(MemCpyInst *MemCpyToConvert, VarFieldInfo TypeIn
 
 	Type *int8Type = Type::getInt8Ty(ctx);
 
-	int total = 0;
-	for (auto &pair : TypeInfo.FieldSizesAndOffsets) {
-		total += pair.first;
-	}
 	ConstantInt *constLength = llvm::dyn_cast<llvm::ConstantInt>(MemCpyToConvert->getLength());
-	if (constLength) {
-		if (total != constLength->getZExtValue()) {
-			uint64_t previousEnd = 0;
-			for (auto &pair : TypeInfo.FieldSizesAndOffsets) {
-				uint64_t offset = pair.second;
-				uint64_t size = pair.first;
-				if (offset > previousEnd) {
-					uninitialisedFields.push_back(
-						std::make_pair(previousEnd, offset));
-				}
-				previousEnd = offset + size;
-			}
-			if (previousEnd < constLength->getZExtValue()) {
-				uninitialisedFields.push_back(
-					std::make_pair(previousEnd, constLength->getZExtValue()));
-			}
-		}
+	uint64_t copyLen = constLength ? constLength->getZExtValue() : UINT64_MAX;
+
+	/* Keep only non-zero fields that fit strictly within copyLen and do not overlap
+	 * (e.g. partial-struct copies where DWARF describes the full enclosing struct,
+	 * or enum/union debug info with overlapping variants). */
+	std::vector<std::pair<uint64_t, uint64_t>> validFields;
+	for (const auto &pair : TypeInfo.FieldSizesAndOffsets) {
+		uint64_t size = pair.first;
+		uint64_t offset = pair.second;
+		if (size == 0 || offset >= copyLen || size > copyLen - offset)
+			continue;
+		validFields.push_back(pair);
+	}
+	std::sort(validFields.begin(), validFields.end(),
+		  [](const auto &a, const auto &b) {
+			  return a.second != b.second ? a.second < b.second : a.first < b.first;
+		  });
+
+	std::vector<std::pair<uint64_t, uint64_t>> nonOverlapping;
+	uint64_t previousEnd = 0;
+	for (const auto &pair : validFields) {
+		uint64_t size = pair.first;
+		uint64_t offset = pair.second;
+		if (offset < previousEnd)
+			continue;
+		if (offset > previousEnd)
+			uninitialisedFields.push_back(std::make_pair(previousEnd, offset));
+		nonOverlapping.push_back(pair);
+		previousEnd = offset + size;
+	}
+	if (constLength && previousEnd < copyLen) {
+		uninitialisedFields.push_back(std::make_pair(previousEnd, copyLen));
 	}
 
-	for (int i = 0; i < TypeInfo.FieldSizesAndOffsets.size(); i++) {
-		if (TypeInfo.FieldSizesAndOffsets[i].first ==
-		    0) // Skip zero sized fields, e.g. phantomdata
-		{
-			continue;
-		}
+	for (const auto &field : nonOverlapping) {
+		Value *index = ConstantInt::get(builder.getInt64Ty(), field.second);
 
-		Value *index = ConstantInt::get(builder.getInt64Ty(),
-						(TypeInfo.FieldSizesAndOffsets[i].second));
-
-		Type *TypeToInsert =
-			IntegerType::get(ctx, TypeInfo.FieldSizesAndOffsets[i].first * 8);
+		Type *TypeToInsert = IntegerType::get(ctx, field.first * 8);
 
 		Value *srcGEP = builder.CreateGEP(int8Type, MemCpyToConvert->getSource(), index,
 						  "debug_src_gep");
@@ -261,12 +267,24 @@ auto promoteMemcpy(MemCpyInst *MI, SmallVector<llvm::MemIntrinsic *> &promoted) 
 	Value *destPtr = builder.CreateBitCast(MI->getRawDest(), int8Type->getPointerTo());
 	Value *srcPtr = builder.CreateBitCast(MI->getRawSource(), int8Type->getPointerTo());
 
-	/* Copy byte-by-byte to avoid generating multi-byte loads that can
-	 * span coherence bucket boundaries (8-byte aligned words) in MIXER.
-	 * A load i64 from a non-8-byte-aligned address can straddle two
-	 * buckets, causing MIXER to miss overlapping writes in the adjacent
-	 * bucket and report false uninitialized-memory errors. */
-	for (uint64_t i = 0; i < lengthValue; ++i) {
+	/* Copy using the largest power-of-2 width <= 8 guaranteed by both source
+	 * and destination alignment so accesses never straddle 8-byte MIXER
+	 * coherence buckets while cutting event volume up to 8x. */
+	uint64_t srcAlign = MI->getSourceAlign().valueOrOne().value();
+	uint64_t dstAlign = MI->getDestAlign().valueOrOne().value();
+	uint64_t align = std::min(srcAlign, dstAlign);
+	uint64_t step = align >= 8 ? 8 : (align >= 4 ? 4 : (align >= 2 ? 2 : 1));
+	Type *stepType = IntegerType::get(ctx, step * 8);
+
+	uint64_t i = 0;
+	for (; i + step <= lengthValue; i += step) {
+		Value *index = ConstantInt::get(builder.getInt64Ty(), i);
+		Value *srcGEP = builder.CreateGEP(int8Type, srcPtr, index, "src_gep");
+		Value *destGEP = builder.CreateGEP(int8Type, destPtr, index, "dest_gep");
+		Value *loadedVal = builder.CreateLoad(stepType, srcGEP, "load_chunk");
+		builder.CreateStore(loadedVal, destGEP);
+	}
+	for (; i < lengthValue; ++i) {
 		Value *index = ConstantInt::get(builder.getInt64Ty(), i);
 		Value *srcGEP = builder.CreateGEP(int8Type, srcPtr, index, "src_gep");
 		Value *destGEP = builder.CreateGEP(int8Type, destPtr, index, "dest_gep");
@@ -342,6 +360,7 @@ auto PromoteMemcpy::run(Function &F, FunctionAnalysisManager &FAM) -> PreservedA
 				if (!TypeInfo.FieldSizesAndOffsets.empty()) {
 					found++;
 					convertMemcpyWithDebugInfo(MI, TypeInfo, promoted);
+					modified = true;
 				} else {
 					modified |= promoteMemcpy(MI, promoted);
 				}

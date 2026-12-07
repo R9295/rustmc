@@ -42,6 +42,37 @@ loop:
 done:
   ret i64 %buflen
 }
+
+@__genmc_sym_getrandom = private unnamed_addr constant [10 x i8] c"getrandom\00"
+
+define ptr @dlsym(ptr %handle, ptr %sym) {
+entry:
+  %is_null = icmp eq ptr %sym, null
+  br i1 %is_null, label %not_found, label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %p1 = getelementptr inbounds i8, ptr %sym, i64 %i
+  %p2 = getelementptr inbounds [10 x i8], ptr @__genmc_sym_getrandom, i64 0, i64 %i
+  %c1 = load i8, ptr %p1, align 1
+  %c2 = load i8, ptr %p2, align 1
+  %eq = icmp eq i8 %c1, %c2
+  br i1 %eq, label %check_end, label %not_found
+
+check_end:
+  %is_end = icmp eq i8 %c1, 0
+  br i1 %is_end, label %found_getrandom, label %cont
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+found_getrandom:
+  ret ptr @getrandom
+
+not_found:
+  ret ptr null
+}
 @__genmc_errno = global i32 0
 
 define ptr @__errno_location() {
@@ -283,6 +314,132 @@ differ:
   ret i32 %diff
 
 equal:
+  ret i32 0
+}
+
+; strlen - byte-by-byte length in GenMC's modelled address space
+define i64 @strlen(ptr %s) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %next ]
+  %p = getelementptr i8, ptr %s, i64 %i
+  %c = load i8, ptr %p, align 1
+  %is_zero = icmp eq i8 %c, 0
+  br i1 %is_zero, label %done, label %next
+
+next:
+  %i.next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret i64 %i
+}
+
+; open64 - modelled stub returning ENOENT so probes like /proc or /sys fail cleanly
+define i32 @open64(ptr %path, i32 %flags, ...) {
+entry:
+  store i32 2, ptr @__genmc_errno, align 4
+  ret i32 -1
+}
+
+; sched_getaffinity - report 1 online CPU deterministically
+define i32 @sched_getaffinity(i32 %pid, i64 %cpusetsize, ptr %mask) {
+entry:
+  %ok_ptr = icmp ne ptr %mask, null
+  %ok_sz = icmp ugt i64 %cpusetsize, 0
+  %ok = and i1 %ok_ptr, %ok_sz
+  br i1 %ok, label %set_bit, label %done
+
+set_bit:
+  store i8 1, ptr %mask, align 1
+  br label %done
+
+done:
+  ret i32 0
+}
+
+; sysconf - deterministic page size and single-CPU count
+define i64 @sysconf(i32 %name) {
+entry:
+  switch i32 %name, label %unknown [
+    i32 30, label %pagesize
+    i32 83, label %ncpus
+    i32 84, label %ncpus
+  ]
+
+pagesize:
+  ret i64 4096
+
+ncpus:
+  ret i64 1
+
+unknown:
+  ret i64 -1
+}
+
+; getenv - deterministic empty environment (avoids passing virtual pointers to native glibc)
+define ptr @getenv(ptr %name) {
+entry:
+  ret ptr null
+}
+
+; pthread_setname_np / sched_yield - no-ops
+define i32 @pthread_setname_np(i64 %thread, ptr %name) {
+entry:
+  ret i32 0
+}
+
+define i32 @sched_yield() {
+entry:
+  ret i32 0
+}
+
+define i32 @pthread_atfork(ptr %prepare, ptr %parent, ptr %child) {
+entry:
+  ret i32 0
+}
+
+declare i32 @__VERIFIER_thread_self() #1
+
+define i64 @pthread_self() {
+entry:
+  %tid = call i32 @__VERIFIER_thread_self() #5
+  %nz = add i32 %tid, 1
+  %tid64 = zext i32 %nz to i64
+  ret i64 %tid64
+}
+
+define i32 @gettid() {
+entry:
+  %tid = call i32 @__VERIFIER_thread_self() #5
+  %nz = add i32 %tid, 1
+  ret i32 %nz
+}
+
+define i32 @getpid() {
+entry:
+  ret i32 1
+}
+
+define i32 @getuid() {
+entry:
+  ret i32 1000
+}
+
+define i64 @getauxval(i64 %type) {
+entry:
+  ret i64 0
+}
+
+define i32 @isatty(i32 %fd) {
+entry:
+  ret i32 0
+}
+
+define i32 @madvise(ptr %addr, i64 %length, i32 %advice) {
+entry:
   ret i32 0
 }
 

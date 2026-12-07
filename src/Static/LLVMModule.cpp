@@ -274,18 +274,65 @@ static bool matchStdMutexDrop(llvm::Function &F, StdMutexDropMatch &out)
 	return true;
 }
 
+static std::string extractFirstGenericArg(const std::string &dem, size_t ltPos)
+{
+	if (ltPos >= dem.size() || dem[ltPos] != '<')
+		return {};
+	int depth = 0;
+	size_t start = ltPos + 1;
+	for (size_t i = start; i < dem.size(); ++i) {
+		char c = dem[i];
+		if (c == '<') {
+			++depth;
+		} else if (c == '>') {
+			if (depth == 0)
+				return dem.substr(start, i - start);
+			--depth;
+		} else if (c == ',' && depth == 0) {
+			return dem.substr(start, i - start);
+		}
+	}
+	return {};
+}
+
 static bool lowerRustMutexes(llvm::Module &mod, bool trace)
 {
-	bool hasStdCondvar = false;
+	bool hasGlobalStdCondvar = false;
+	std::unordered_set<std::string> condvarMutexTypes;
 	bool hasParkingLotCondvar = false;
 	for (auto &F : mod) {
 		if (F.isDeclaration())
 			continue;
 		auto dem = stripLtoCloneSuffix(llvm::demangle(F.getName().str()));
-		if ((dem.find("std::sync::") != std::string::npos &&
-		     dem.find("condvar::Condvar>::wait") != std::string::npos) ||
-		    dem.find("futex::Condvar>::wait") != std::string::npos)
-			hasStdCondvar = true;
+		if (dem.find("std::sync::") != std::string::npos) {
+			auto pos = dem.find("condvar::Condvar>::wait");
+			if (pos != std::string::npos) {
+				auto lt = dem.find("::<", pos);
+				auto T = (lt != std::string::npos)
+						 ? extractFirstGenericArg(dem, lt + 2)
+						 : std::string{};
+				if (!T.empty())
+					condvarMutexTypes.insert(T);
+				else
+					hasGlobalStdCondvar = true;
+			}
+		} else if (dem.find("futex::Condvar>::wait") != std::string::npos) {
+			/* Only force global fallback if called outside std::sync::*::condvar::Condvar */
+			for (auto *U : F.users()) {
+				auto *CI = llvm::dyn_cast<llvm::CallBase>(U);
+				auto *caller = CI ? CI->getFunction() : nullptr;
+				if (!caller) {
+					hasGlobalStdCondvar = true;
+					break;
+				}
+				auto cdem = stripLtoCloneSuffix(llvm::demangle(caller->getName().str()));
+				if (cdem.find("condvar::Condvar>::wait") == std::string::npos &&
+				    cdem.find("futex::Condvar>::wait") == std::string::npos) {
+					hasGlobalStdCondvar = true;
+					break;
+				}
+			}
+		}
 		if (dem.find("parking_lot::condvar::Condvar>::wait") != std::string::npos)
 			hasParkingLotCondvar = true;
 	}
@@ -302,26 +349,87 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace)
 	size_t loweredStd = 0;
 	size_t loweredSha = 0;
 
-	/* 0. Lower sha2::sha256::compress256 to exact native FIPS-180-4 intrinsic */
+	/* 0. Lower sha2::sha256::compress256 and blake3::portable::compress_{in_place,xof}
+	 * to exact native crypto intrinsics */
 	{
 		auto *i64Ty = llvm::Type::getInt64Ty(ctx);
 		auto *voidTy = llvm::Type::getVoidTy(ctx);
 		auto shaFn = mod.getOrInsertFunction(
 			"__VERIFIER_sha256_compress",
 			llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i64Ty}, false));
+		auto blake3InPlaceFn = mod.getOrInsertFunction(
+			"__VERIFIER_blake3_compress_in_place",
+			llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i8Ty, i64Ty, i8Ty}, false));
+		auto blake3XofFn = mod.getOrInsertFunction(
+			"__VERIFIER_blake3_compress_xof",
+			llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy, i8Ty, i64Ty, i8Ty}, false));
+		auto gf256MulFn = mod.getOrInsertFunction(
+			"__VERIFIER_gf256_mul_slice",
+			llvm::FunctionType::get(voidTy, {i8Ty, ptrTy, i64Ty, ptrTy, i64Ty}, false));
+		auto gf256MulXorFn = mod.getOrInsertFunction(
+			"__VERIFIER_gf256_mul_slice_xor",
+			llvm::FunctionType::get(voidTy, {i8Ty, ptrTy, i64Ty, ptrTy, i64Ty}, false));
 		for (auto &F : mod) {
-			if (F.isDeclaration() || F.arg_size() != 3 || !F.getReturnType()->isVoidTy())
-				continue;
-			if (!F.getArg(0)->getType()->isPointerTy() ||
-			    !F.getArg(1)->getType()->isPointerTy() ||
-			    !F.getArg(2)->getType()->isIntegerTy(64))
+			if (F.isDeclaration() || !F.getReturnType()->isVoidTy())
 				continue;
 			auto dem = stripLtoCloneSuffix(llvm::demangle(F.getName().str()));
-			if (dem == "sha2::sha256::compress256") {
+			if (dem == "sha2::sha256::compress256" && F.arg_size() == 3 &&
+			    F.getArg(0)->getType()->isPointerTy() &&
+			    F.getArg(1)->getType()->isPointerTy() &&
+			    F.getArg(2)->getType()->isIntegerTy(64)) {
 				F.deleteBody();
 				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
 				llvm::IRBuilder<> B(BB);
 				B.CreateCall(shaFn, {F.getArg(0), F.getArg(1), F.getArg(2)});
+				B.CreateRetVoid();
+				++loweredSha;
+			} else if (dem == "blake3::portable::compress_in_place" &&
+				   F.arg_size() == 5 &&
+				   F.getArg(0)->getType()->isPointerTy() &&
+				   F.getArg(1)->getType()->isPointerTy() &&
+				   F.getArg(2)->getType()->isIntegerTy(8) &&
+				   F.getArg(3)->getType()->isIntegerTy(64) &&
+				   F.getArg(4)->getType()->isIntegerTy(8)) {
+				F.deleteBody();
+				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
+				llvm::IRBuilder<> B(BB);
+				B.CreateCall(blake3InPlaceFn,
+					     {F.getArg(0), F.getArg(1), F.getArg(2), F.getArg(3),
+					      F.getArg(4)});
+				B.CreateRetVoid();
+				++loweredSha;
+			} else if (dem == "blake3::portable::compress_xof" &&
+				   F.arg_size() == 6 &&
+				   F.getArg(0)->getType()->isPointerTy() &&
+				   F.getArg(1)->getType()->isPointerTy() &&
+				   F.getArg(2)->getType()->isPointerTy() &&
+				   F.getArg(3)->getType()->isIntegerTy(8) &&
+				   F.getArg(4)->getType()->isIntegerTy(64) &&
+				   F.getArg(5)->getType()->isIntegerTy(8)) {
+				F.deleteBody();
+				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
+				llvm::IRBuilder<> B(BB);
+				B.CreateCall(blake3XofFn,
+					     {F.getArg(0), F.getArg(1), F.getArg(2), F.getArg(3),
+					      F.getArg(4), F.getArg(5)});
+				B.CreateRetVoid();
+				++loweredSha;
+			} else if ((dem == "reed_solomon_erasure::galois_8::mul_slice" ||
+				    dem == "reed_solomon_erasure::galois_8::mul_slice_xor") &&
+				   F.arg_size() == 5 &&
+				   F.getArg(0)->getType()->isIntegerTy(8) &&
+				   F.getArg(1)->getType()->isPointerTy() &&
+				   F.getArg(2)->getType()->isIntegerTy(64) &&
+				   F.getArg(3)->getType()->isPointerTy() &&
+				   F.getArg(4)->getType()->isIntegerTy(64)) {
+				auto fn = (dem == "reed_solomon_erasure::galois_8::mul_slice")
+						  ? gf256MulFn
+						  : gf256MulXorFn;
+				F.deleteBody();
+				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
+				llvm::IRBuilder<> B(BB);
+				B.CreateCall(fn, {F.getArg(0), F.getArg(1), F.getArg(2),
+						  F.getArg(3), F.getArg(4)});
 				B.CreateRetVoid();
 				++loweredSha;
 			}
@@ -378,7 +486,7 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace)
 	}
 
 	/* 2. Lower std::sync::poison::mutex::Mutex<T> (4-byte AtomicU32) per type T */
-	if (!hasStdCondvar) {
+	if (!hasGlobalStdCondvar) {
 		const std::string kMutexPrefix = "<std::sync::poison::mutex::Mutex<";
 		const std::string kGuardPrefix = "<std::sync::poison::mutex::MutexGuard<";
 		const std::string kGuardDropSuffix = " as core::ops::drop::Drop>::drop";
@@ -390,6 +498,8 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace)
 			bool unsafe = false;
 		};
 		std::unordered_map<std::string, TypeGroup> groups;
+		for (const auto &ct : condvarMutexTypes)
+			groups[ct].unsafe = true;
 
 		for (auto &F : mod) {
 			if (F.isDeclaration())
@@ -651,7 +761,8 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 	 * telemetry/logging/metrics sinks don't drag in unreachable runtime graphs. */
 	if (!conf->noopFuns.empty()) {
 		for (auto &F : mod) {
-			if (F.isDeclaration() || !F.getReturnType()->isVoidTy())
+			if (F.isDeclaration() || !F.getReturnType()->isVoidTy() ||
+			    F.hasStructRetAttr() || F.doesNotReturn())
 				continue;
 			auto demangled = llvm::demangle(F.getName().str());
 			bool match = false;

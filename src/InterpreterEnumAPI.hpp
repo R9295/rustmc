@@ -121,6 +121,10 @@ enum class InternalFunctions {
 	/* Memory intrinsics */
 
 	FN_Sha256Compress,
+	FN_Blake3CompressInPlace,
+	FN_Blake3CompressXof,
+	FN_Gf256MulSlice,
+	FN_Gf256MulSliceXor,
 	/* Pure crypto acceleration */
 };
 

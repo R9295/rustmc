@@ -493,13 +493,19 @@ std::unique_ptr<VectorClock> ExecutionGraph::getViewFromStamp(Stamp stamp) const
 	auto preds = std::make_unique<View>();
 
 	for (auto i = 0u; i < getNumThreads(); i++) {
-		for (auto j = (int)getThreadSize(i) - 1; j >= 0; j--) {
-			auto *lab = getEventLabel(Event(i, j));
-			if (lab->getStamp() <= stamp) {
-				preds->setMax(Event(i, j));
-				break;
+		const auto &thr = events[i];
+		int lo = 0, hi = (int)thr.size() - 1, ans = -1;
+		while (lo <= hi) {
+			int mid = lo + (hi - lo) / 2;
+			if (thr[mid]->getStamp() <= stamp) {
+				ans = mid;
+				lo = mid + 1;
+			} else {
+				hi = mid - 1;
 			}
 		}
+		if (ans >= 0)
+			preds->setMax(Event(i, ans));
 	}
 	return preds;
 }
@@ -543,55 +549,101 @@ void ExecutionGraph::cutToStamp(Stamp stamp)
 {
 	auto preds = getViewFromStamp(stamp);
 
-	/* Inform all calculators about the events cutted */
-	removeAfter(*preds);
+	/* O(N_removed) cleanup: walk only the events being removed rather than
+	 * scanning all kept events in the graph. */
+	std::unordered_set<SAddr> touchedBuckets;
+	for (auto i = 0u; i < getNumThreads(); i++) {
+		const auto &thr = events[i];
+		if (thr.empty())
+			continue;
+		size_t firstRemoved = (size_t)preds->getMax(i) + 1;
+		for (size_t j = firstRemoved; j < thr.size(); ++j) {
+			auto *lab = thr[j].get();
+			if (!lab)
+				continue;
 
-	/* Remove any 'pointers' to events that will be removed */
-	for (auto i = 0u; i < preds->size(); i++) {
-		for (auto j = 0u; j <= preds->getMax(i); j++) {
-			auto *lab = getEventLabel(Event(i, j));
-			if (auto *wLab = llvm::dyn_cast<WriteLabel>(lab)) {
-				wLab->removeReader([&](ReadLabel &rLab) {
-					return !preds->contains(rLab.getPos());
-				});
+			if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab)) {
+				touchedBuckets.insert(getBucket(mLab->getAddr()));
+				if (auto *aLab = mLab->getAlloc(); aLab && preds->contains(aLab->getPos())) {
+					aLab->removeAccess([&](MemAccessLabel &oLab) {
+						return &oLab == mLab;
+					});
+				}
 			}
 			if (auto *rLab = llvm::dyn_cast<ReadLabel>(lab)) {
-				std::ranges::for_each(rLab->getRfs(), [&](const auto &p){
-					auto pos = p.first->getPos();
-					if (!preds->contains(pos))
-						rLab->removeRf(pos);
-				});
+				for (const auto &p : rLab->getRfs()) {
+					if (p.first && preds->contains(p.first->getPos())) {
+						if (auto *wLab = llvm::dyn_cast<WriteLabel>(p.first)) {
+							wLab->removeReader([&](ReadLabel &oLab) {
+								return &oLab == rLab;
+							});
+						}
+					}
+				}
 			}
-			if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab)) {
-				if (mLab->getAlloc() && !preds->contains(mLab->getAlloc()))
-					mLab->setAlloc(nullptr);
-			}
-			if (auto *eLab = llvm::dyn_cast<ThreadFinishLabel>(lab)) {
-				if (eLab->getParentJoin() &&
-				    !preds->contains(eLab->getParentJoin()->getPos()))
-					eLab->setParentJoin(nullptr);
-			}
-			if (auto *dLab = llvm::dyn_cast<FreeLabel>(lab)) {
-				if (dLab->getAlloc() && !preds->contains(dLab->getAlloc()))
-					dLab->setAlloc(nullptr);
+			if (auto *wLab = llvm::dyn_cast<WriteLabel>(lab)) {
+				for (auto &rLab : wLab->readers()) {
+					if (preds->contains(rLab.getPos()))
+						rLab.removeRf(wLab->getPos());
+				}
 			}
 			if (auto *aLab = llvm::dyn_cast<MallocLabel>(lab)) {
-				if (aLab->getFree() && !preds->contains(aLab->getFree()->getPos()))
-					aLab->setFree(nullptr);
-				aLab->removeAccess([&](MemAccessLabel &mLab) {
-					return !preds->contains(mLab.getPos());
-				});
+				for (auto &mLab : aLab->accesses()) {
+					if (preds->contains(mLab.getPos()))
+						mLab.setAlloc(nullptr);
+				}
+				if (auto *dLab = aLab->getFree(); dLab && preds->contains(dLab->getPos()))
+					dLab->setAlloc(nullptr);
 			}
-			/* No special action for CreateLabels; we can
-			 * keep the begin event of the child the since
-			 * it will not be deleted */
+			if (auto *dLab = llvm::dyn_cast<FreeLabel>(lab)) {
+				if (auto *aLab = dLab->getAlloc(); aLab && preds->contains(aLab->getPos())) {
+					if (aLab->getFree() == dLab)
+						aLab->setFree(nullptr);
+				}
+			}
+			if (auto *jLab = llvm::dyn_cast<ThreadJoinLabel>(lab)) {
+				auto cid = jLab->getChildId();
+				if (cid < getNumThreads() && !events[cid].empty()) {
+					auto cIdx = (size_t)preds->getMax(cid);
+					if (cIdx < events[cid].size()) {
+						if (auto *eLab = llvm::dyn_cast_or_null<ThreadFinishLabel>(
+							    events[cid][cIdx].get());
+						    eLab && eLab->getParentJoin() == jLab)
+							eLab->setParentJoin(nullptr);
+					}
+				}
+			}
 		}
 	}
 
-	/* Restrict the graph according to the view (keep begins around) */
+	/* Clean coherence & initRfs only for buckets touched by removed accesses */
+	for (const auto &bucket : touchedBuckets) {
+		auto lIt = coherence.find(bucket);
+		if (lIt != coherence.end()) {
+			for (auto sIt = lIt->second.begin(); sIt != lIt->second.end();) {
+				if (!preds->contains(sIt->getPos()))
+					sIt = lIt->second.erase(sIt);
+				else
+					++sIt;
+			}
+		}
+		auto &initRfs = getInitLabel()->initRfs;
+		auto rIt = initRfs.find(bucket);
+		if (rIt != initRfs.end()) {
+			std::erase_if(rIt->second, [&](ReadLabel *rLab) {
+				return !preds->contains(rLab->getPos());
+			});
+		}
+	}
+
+	/* Restrict the graph according to the view (keep begins around).
+	 * Iterate backwards so unindexAddrLabel pops from .back() in O(1). */
 	for (auto i = 0u; i < getNumThreads(); i++) {
 		auto &thr = events[i];
-		for (auto j = preds->getMax(i) + 1; j < thr.size(); ++j) {
+		if (thr.empty())
+			continue;
+		size_t firstRemoved = (size_t)preds->getMax(i) + 1;
+		for (size_t j = thr.size(); j-- > firstRemoved;) {
 			if (auto *aLab = llvm::dyn_cast_or_null<MallocLabel>(thr[j].get()))
 				allocMap.erase(aLab->getAllocAddr());
 			if (llvm::isa_and_nonnull<HpProtectLabel>(thr[j].get()))
@@ -599,7 +651,7 @@ void ExecutionGraph::cutToStamp(Stamp stamp)
 			if (thr[j])
 				unindexAddrLabel(thr[j].get());
 		}
-		thr.erase(thr.begin() + preds->getMax(i) + 1, thr.end());
+		thr.erase(thr.begin() + firstRemoved, thr.end());
 	}
 	return;
 }
@@ -607,9 +659,18 @@ void ExecutionGraph::cutToStamp(Stamp stamp)
 void ExecutionGraph::compressStampsAfter(Stamp st)
 {
 	resetStamp(st + 1);
-	for (auto &lab : labels(*this)) {
-		if (lab.getStamp() > st)
-			lab.setStamp(nextStamp());
+	for (auto i = 0u; i < getNumThreads(); i++) {
+		const auto &thr = events[i];
+		if (thr.empty())
+			continue;
+		/* Within each thread of a non-dep ExecutionGraph, stamps are
+		 * strictly increasing; skip the entire thread if its tail <= st. */
+		if (thr.back()->getStamp() <= st && thr.front()->getStamp() <= st)
+			continue;
+		for (auto &uLab : thr) {
+			if (uLab && uLab->getStamp() > st)
+				uLab->setStamp(nextStamp());
+		}
 	}
 }
 

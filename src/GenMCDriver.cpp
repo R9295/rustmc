@@ -35,9 +35,11 @@
 #include "SExprVisitor.hpp"
 #include "ThreadPool.hpp"
 #include "config.h"
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/Format.h>
+#include <llvm/Support/Signals.h>
 #include <llvm/Support/raw_os_ostream.h>
 
 #include <algorithm>
@@ -909,9 +911,35 @@ std::vector<ThreadInfo> createExecutionContext(const ExecutionGraph &g)
 	return tis;
 }
 
+static ExecutionGraph *gActiveGraphForDiag = nullptr;
+static llvm::Interpreter *gActiveEEForDiag = nullptr;
+static void diagSigUsr1Handler(int)
+{
+	if (gActiveGraphForDiag) {
+		llvm::errs() << "\n[SIGUSR1] threads=" << gActiveGraphForDiag->getNumThreads()
+			     << " max_stamp=" << gActiveGraphForDiag->getMaxStamp() << "\n";
+	}
+	if (gActiveEEForDiag) {
+		llvm::errs() << "[SIGUSR1] Rust ECStack:\n";
+		for (const auto &sf : gActiveEEForDiag->ECStack()) {
+			if (sf.CurFunction)
+				llvm::errs() << "  "
+					     << llvm::demangle(sf.CurFunction->getName().str())
+					     << "\n";
+		}
+	}
+	llvm::errs() << "[SIGUSR1] C++ Stack:\n";
+	llvm::sys::PrintStackTrace(llvm::errs(), 0);
+	llvm::errs().flush();
+	_exit(124);
+}
+
 void GenMCDriver::explore()
 {
 	auto *EE = getEE();
+	gActiveGraphForDiag = &getGraph();
+	gActiveEEForDiag = EE;
+	std::signal(SIGUSR1, diagSigUsr1Handler);
 
 	resetExplorationOptions();
 	EE->setExecutionContext(createExecutionContext(getGraph()));
@@ -922,6 +950,15 @@ void GenMCDriver::explore()
 		EE->runAsMain(getConf()->programEntryFun);
 		if (getConf()->persevere)
 			EE->runRecovery();
+
+		if (std::getenv("RUSTMC_TRACE_EVERY_N")) {
+			auto &g = getGraph();
+			llvm::errs() << "[exec] runAsMain done: threads=" << g.getNumThreads()
+				     << " max_stamp=" << g.getMaxStamp()
+				     << " explored=" << result.explored
+				     << " blocked=" << result.exploredBlocked << "\n";
+			llvm::errs().flush();
+		}
 
 		auto validExecution = false;
 		while (!validExecution) {
@@ -940,6 +977,10 @@ void GenMCDriver::explore()
 			}
 			auto pos = item->getPos();
 			validExecution = restrictAndRevisit(stamp, item) && isRevisitValid(*item);
+			if (validExecution && std::getenv("RUSTMC_TRACE_EVERY_N")) {
+				llvm::errs() << "[revisit] stamp=" << stamp << " pos=" << pos << "\n";
+				llvm::errs().flush();
+			}
 		}
 	}
 }
@@ -1028,6 +1069,26 @@ EventLabel *GenMCDriver::addLabelToGraph(std::unique_ptr<EventLabel> lab)
 		g.addAlloc(findAllocatingLabel(g, mLab->getAddr()), mLab);
 
 	lastAdded = addedLab->getPos();
+	static const uint64_t traceEveryN = []() -> uint64_t {
+		const char *e = std::getenv("RUSTMC_TRACE_EVERY_N");
+		return e ? std::strtoull(e, nullptr, 10) : 0;
+	}();
+	if (traceEveryN && addedLab->getIndex() > 0 && (addedLab->getIndex() % traceEveryN) == 0) {
+		static const auto t0 = std::chrono::steady_clock::now();
+		auto sec = std::chrono::duration_cast<std::chrono::seconds>(
+				   std::chrono::steady_clock::now() - t0)
+				   .count();
+		llvm::errs() << "[progress +" << sec << "s] " << addedLab->getPos()
+			     << " thrs=" << g.getNumThreads() << " stack:";
+		const auto &ec = getEE()->ECStack();
+		size_t start = ec.size() > 5 ? ec.size() - 5 : 0;
+		for (size_t i = start; i < ec.size(); ++i) {
+			if (ec[i].CurFunction)
+				llvm::errs() << " -> " << llvm::demangle(ec[i].CurFunction->getName().str());
+		}
+		llvm::errs() << "\n";
+		llvm::errs().flush();
+	}
 	if (addedLab->getIndex() >= getConf()->warnOnGraphSize) {
 		LOG_ONCE("large-graph", VerbosityLevel::Tip)
 			<< "The execution graph seems quite large. "
@@ -2715,6 +2776,25 @@ void GenMCDriver::reportError(const ErrorDetails &details)
 	auto *errLab = g.getEventLabel(details.pos);
 	if (isInvalidAccessError(details.type) && llvm::isa<ReadLabel>(errLab))
 		g.changeRf(errLab->getPos(), Event::getBottom());
+
+	if (std::getenv("RUSTMC_TRACE_ERROR")) {
+		llvm::errs() << "[error] " << details.type << " at " << errLab->getPos() << "\n";
+		if (auto *ml = llvm::dyn_cast<MemAccessLabel>(errLab)) {
+			llvm::errs() << "  addr=" << ml->getAddr() << " size=" << ml->getSize() << "\n";
+		}
+		if (!details.msg.empty())
+			llvm::errs() << "  msg=" << details.msg << "\n";
+		for (const auto &sf : getEE()->ECStack()) {
+			if (sf.CurFunction) {
+				llvm::errs() << "  " << llvm::demangle(sf.CurFunction->getName().str()) << "\n";
+			}
+		}
+		llvm::errs().flush();
+		if (details.shouldHalt) {
+			halt(details.type);
+			return;
+		}
+	}
 
 	/* Print a basic error message and the graph.
 	 * We have to save the interpreter state as replaying will

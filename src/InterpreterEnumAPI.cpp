@@ -90,6 +90,10 @@ const std::unordered_map<std::string, InternalFunctions> internalFunNames = {
 	{"memcpy", InternalFunctions::FN_Memcpy},
 	{"memmove", InternalFunctions::FN_Memmove},
 	{"memset", InternalFunctions::FN_Memset},
-	/* Pure deterministic SHA-256 block compression */
+	/* Pure deterministic SHA-256 / BLAKE3 block compression */
 	{"__VERIFIER_sha256_compress", InternalFunctions::FN_Sha256Compress},
+	{"__VERIFIER_blake3_compress_in_place", InternalFunctions::FN_Blake3CompressInPlace},
+	{"__VERIFIER_blake3_compress_xof", InternalFunctions::FN_Blake3CompressXof},
+	{"__VERIFIER_gf256_mul_slice", InternalFunctions::FN_Gf256MulSlice},
+	{"__VERIFIER_gf256_mul_slice_xor", InternalFunctions::FN_Gf256MulSliceXor},
 };

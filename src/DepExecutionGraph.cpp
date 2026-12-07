@@ -134,6 +134,17 @@ void DepExecutionGraph::cutToStamp(Stamp stamp)
 	}
 }
 
+void DepExecutionGraph::compressStampsAfter(Stamp st)
+{
+	resetStamp(st + 1);
+	for (auto &thr : events) {
+		for (auto &uLab : thr) {
+			if (uLab && uLab->getStamp() > st)
+				uLab->setStamp(nextStamp());
+		}
+	}
+}
+
 std::unique_ptr<ExecutionGraph> DepExecutionGraph::getCopyUpTo(const VectorClock &v) const
 {
 	auto og = std::unique_ptr<DepExecutionGraph>(new DepExecutionGraph());

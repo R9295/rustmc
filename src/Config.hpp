@@ -70,6 +70,7 @@ public:
 	std::optional<unsigned> unroll;
 	VSet<std::string> noUnrollFuns;
 	std::vector<std::string> noopFuns;
+	std::vector<std::string> noopThreads;
 	bool castElimination;
 	bool inlineFunctions;
 	bool loopJumpThreading;

@@ -47,6 +47,8 @@ public:
 
 	void cutToStamp(Stamp st) override;
 
+	void compressStampsAfter(Stamp st) override;
+
 	std::unique_ptr<ExecutionGraph> getCopyUpTo(const VectorClock &v) const override;
 };
 

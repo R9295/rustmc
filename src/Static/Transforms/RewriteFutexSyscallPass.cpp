@@ -29,6 +29,7 @@
 using namespace llvm;
 
 static constexpr int64_t NR_FUTEX = 202;
+static constexpr int64_t NR_GETRANDOM = 318;
 
 static constexpr int32_t FUTEX_OP_MASK_ = 0x7F;
 static constexpr int32_t FUTEX_WAIT_ = 0;
@@ -70,6 +71,30 @@ static void rewriteFutexWake(CallInst *CI)
 	CI->eraseFromParent();
 }
 
+static void rewriteGetrandomSyscall(Module &M, CallInst *CI)
+{
+	IRBuilder<> builder(CI);
+	auto &ctx = CI->getContext();
+	auto *i64Ty = Type::getInt64Ty(ctx);
+	auto *i32Ty = Type::getInt32Ty(ctx);
+	auto *ptrTy = PointerType::getUnqual(ctx);
+
+	auto *getrandomTy = FunctionType::get(i64Ty, {ptrTy, i64Ty, i32Ty}, false);
+	auto getrandomFn = M.getOrInsertFunction("getrandom", getrandomTy);
+
+	Value *buf = CI->getArgOperand(1);
+	Value *len = CI->getArgOperand(2);
+	if (len->getType() != i64Ty)
+		len = builder.CreateZExtOrTrunc(len, i64Ty);
+	Value *flags = CI->getArgOperand(3);
+	if (flags->getType() != i32Ty)
+		flags = builder.CreateZExtOrTrunc(flags, i32Ty);
+
+	auto *call = builder.CreateCall(getrandomFn, {buf, len, flags});
+	CI->replaceAllUsesWith(call);
+	CI->eraseFromParent();
+}
+
 static void rewriteNonFutexSyscall(CallInst *CI)
 {
 	IRBuilder<> builder(CI);
@@ -101,6 +126,11 @@ auto RewriteFutexSyscallPass::run(Module &M, ModuleAnalysisManager &MAM) -> Pres
 			continue;
 		}
 		auto sysno = sysnoConst->getSExtValue();
+
+		if (sysno == NR_GETRANDOM && CI->arg_size() >= 4) {
+			rewriteGetrandomSyscall(M, CI);
+			continue;
+		}
 
 		if (sysno != NR_FUTEX) {
 			rewriteNonFutexSyscall(CI);

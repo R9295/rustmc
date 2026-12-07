@@ -362,12 +362,23 @@ public:
 		return locCO.erase(StoreList::iterator(wLab));
 	}
 
-	/* Returns all MemAccessLabels/FreeLabels at exact address ADDR in O(1) */
-	const std::vector<const EventLabel *> &getSameLocLabels(const SAddr &addr) const
+	struct AddrAccesses {
+		struct ThreadEntry {
+			int tid;
+			std::vector<const EventLabel *> naW;
+			std::vector<const EventLabel *> naR;
+			std::vector<const EventLabel *> atW;
+			std::vector<const EventLabel *> atR;
+		};
+		llvm::SmallVector<ThreadEntry, 1> threads;
+		llvm::SmallVector<const EventLabel *, 1> frees;
+	};
+
+	/* Returns per-thread access buckets at exact address ADDR in O(1) */
+	const AddrAccesses *getAddrAccesses(const SAddr &addr) const
 	{
-		static const std::vector<const EventLabel *> empty;
-		auto it = addrLabels.find(addr);
-		return it != addrLabels.end() ? it->second : empty;
+		auto it = addrAccesses.find(addr);
+		return it != addrAccesses.end() ? &it->second : nullptr;
 	}
 
 	/* Returns true if any HpProtectLabel currently exists in the graph */
@@ -652,7 +663,8 @@ public:
 	virtual void cutToStamp(Stamp st);
 
 	/* Tries to recompress all stamps after ST */
-	void compressStampsAfter(Stamp st);
+	/* Compresses all stamps > st sequentially starting at st + 1 */
+	virtual void compressStampsAfter(Stamp st);
 
 	/* FIXME: Use value ptrs? (less error-prone than using explicit copy fun) */
 	/* Or maybe simply consolidate the copying procedure:
@@ -692,33 +704,88 @@ protected:
 		events[e.thread][e.index] = std::move(lab);
 	};
 
+	static std::vector<const EventLabel *> &pickBucket(AddrAccesses::ThreadEntry &te,
+							   const MemAccessLabel *mLab)
+	{
+		if (mLab->isNotAtomic())
+			return llvm::isa<WriteLabel>(mLab) ? te.naW : te.naR;
+		return llvm::isa<WriteLabel>(mLab) ? te.atW : te.atR;
+	}
+
 	void indexAddrLabel(const EventLabel *lab)
 	{
-		if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab))
-			addrLabels[mLab->getAddr()].push_back(lab);
-		else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab))
-			addrLabels[fLab->getFreedAddr()].push_back(lab);
+		if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab)) {
+			auto &entry = addrAccesses[mLab->getAddr()];
+			int tid = lab->getThread();
+			AddrAccesses::ThreadEntry *te = nullptr;
+			for (auto &t : entry.threads) {
+				if (t.tid == tid) {
+					te = &t;
+					break;
+				}
+			}
+			if (!te) {
+				entry.threads.push_back(AddrAccesses::ThreadEntry{tid, {}, {}, {}, {}});
+				te = &entry.threads.back();
+			}
+			auto &vec = pickBucket(*te, mLab);
+			if (vec.empty() || vec.back()->getIndex() < lab->getIndex()) {
+				vec.push_back(lab);
+			} else {
+				auto it = std::lower_bound(
+					vec.begin(), vec.end(), lab,
+					[](const EventLabel *a, const EventLabel *b) {
+						return a->getIndex() < b->getIndex();
+					});
+				vec.insert(it, lab);
+			}
+		} else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab)) {
+			addrAccesses[fLab->getFreedAddr()].frees.push_back(lab);
+		}
 	}
 
 	void unindexAddrLabel(const EventLabel *lab)
 	{
-		SAddr addr;
-		if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab))
-			addr = mLab->getAddr();
-		else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab))
-			addr = fLab->getFreedAddr();
-		else
-			return;
-		auto it = addrLabels.find(addr);
-		if (it == addrLabels.end())
-			return;
-		auto &vec = it->second;
-		for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
-			if (*rit == lab) {
-				*rit = vec.back();
-				vec.pop_back();
+		if (auto *mLab = llvm::dyn_cast<MemAccessLabel>(lab)) {
+			auto it = addrAccesses.find(mLab->getAddr());
+			if (it == addrAccesses.end())
 				return;
+			auto &entry = it->second;
+			int tid = lab->getThread();
+			for (auto tIt = entry.threads.begin(); tIt != entry.threads.end(); ++tIt) {
+				if (tIt->tid != tid)
+					continue;
+				auto &vec = pickBucket(*tIt, mLab);
+				if (!vec.empty() && vec.back() == lab) {
+					vec.pop_back();
+				} else {
+					for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
+						if (*rit == lab) {
+							vec.erase(std::next(rit).base());
+							break;
+						}
+					}
+				}
+				if (tIt->naW.empty() && tIt->naR.empty() &&
+				    tIt->atW.empty() && tIt->atR.empty())
+					entry.threads.erase(tIt);
+				break;
 			}
+			if (entry.threads.empty() && entry.frees.empty())
+				addrAccesses.erase(it);
+		} else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab)) {
+			auto it = addrAccesses.find(fLab->getFreedAddr());
+			if (it == addrAccesses.end())
+				return;
+			auto &entry = it->second;
+			for (auto fIt = entry.frees.begin(); fIt != entry.frees.end(); ++fIt) {
+				if (*fIt == lab) {
+					entry.frees.erase(fIt);
+					break;
+				}
+			}
+			if (entry.threads.empty() && entry.frees.empty())
+				addrAccesses.erase(it);
 		}
 	}
 
@@ -769,8 +836,8 @@ protected:
 	/* Active HpProtectLabel count for O(1) fast path in isHazptrProtected() */
 	unsigned int numHpProtect = 0;
 
-	/* Exact-address index of MemAccessLabels and FreeLabels for O(1) samelocs() */
-	std::unordered_map<SAddr, std::vector<const EventLabel *>> addrLabels;
+	/* Exact-address per-thread po-sorted access index for O(T) race checking */
+	std::unordered_map<SAddr, AddrAccesses> addrAccesses;
 
 	/* Pers: The ID of the recovery routine.
 	 * It should be -1 if not in recovery mode, or have the

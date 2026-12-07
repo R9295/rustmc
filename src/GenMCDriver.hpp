@@ -305,6 +305,9 @@ public:
 	 * Returns true if the warning should be treated as an error according to the config. */
 	bool reportWarningOnce(Event pos, VerificationError r, const EventLabel *racyLab = nullptr);
 
+	/* Returns a pointer to the user configuration */
+	const Config *getConf() const { return userConf.get(); }
+
 	virtual ~GenMCDriver();
 
 protected:
@@ -314,9 +317,6 @@ protected:
 	/* No copying or copy-assignment of this class is allowed */
 	GenMCDriver(GenMCDriver const &) = delete;
 	GenMCDriver &operator=(GenMCDriver const &) = delete;
-
-	/* Returns a pointer to the user configuration */
-	const Config *getConf() const { return userConf.get(); }
 
 	/* Returns a pointer to the interpreter */
 	llvm::Interpreter *getEE() const { return EE.get(); }

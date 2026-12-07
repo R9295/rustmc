@@ -155,6 +155,10 @@ static llvm::cl::list<std::string> clNoopFuns(
 	"noop-funs", llvm::cl::value_desc("substr"), llvm::cl::cat(clTransformation),
 	llvm::cl::desc("Replace void functions whose demangled name contains substr with a no-op before DCE"));
 
+static llvm::cl::list<std::string> clNoopThreads(
+	"noop-threads", llvm::cl::value_desc("substr"), llvm::cl::cat(clTransformation),
+	llvm::cl::desc("Suppress thread creation when any caller on the stack contains substr"));
+
 static llvm::cl::opt<bool>
 	clDisableLoopJumpThreading("disable-loop-jump-threading", llvm::cl::cat(clTransformation),
 				   llvm::cl::desc("Disable loop-jump-threading transformation"));
@@ -433,6 +437,7 @@ void Config::saveConfigOptions()
 	unroll = clLoopUnroll >= 0 ? std::optional(clLoopUnroll.getValue()) : std::nullopt;
 	noUnrollFuns.insert(clNoUnrollFuns.begin(), clNoUnrollFuns.end());
 	noopFuns.assign(clNoopFuns.begin(), clNoopFuns.end());
+	noopThreads.assign(clNoopThreads.begin(), clNoopThreads.end());
 
 	/* Always exclude runtime library functions from loop unrolling to prevent
 	 * incomplete memory operations when --unroll bound is reached */

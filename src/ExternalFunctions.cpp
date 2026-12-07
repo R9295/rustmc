@@ -46,6 +46,7 @@
 
 #include "Error.hpp"
 #include "Interpreter.h"
+#include <llvm/Demangle/Demangle.h>
 #if defined(HAVE_LLVM_IR_DATALAYOUT_H)
 #include <llvm/IR/DataLayout.h>
 #elif defined(HAVE_LLVM_DATALAYOUT_H)
@@ -253,6 +254,14 @@ static bool ffiInvoke(RawFunc Fn, Function *F, const std::vector<GenericValue> &
 	// TODO: We don't have type information about the remaining arguments, because
 	// this information is never passed into ExecutionEngine::runFunction().
 	if (ArgVals.size() > NumArgs && F->isVarArg()) {
+		if (TheInterpreter) {
+			errs() << "External vararg call stack for '" << F->getName() << "':\n";
+			for (const auto &sf : TheInterpreter->ECStack()) {
+				if (sf.CurFunction)
+					errs() << "  " << llvm::demangle(sf.CurFunction->getName().str()) << "\n";
+			}
+			errs().flush();
+		}
 		report_fatal_error("Calling external var arg function '" + F->getName() +
 				   "' is not supported by the Interpreter.");
 	}
@@ -406,6 +415,14 @@ static GenericValue lle_X_exit(FunctionType *FT, const std::vector<GenericValue>
 // void abort(void)
 static GenericValue lle_X_abort(FunctionType *FT, const std::vector<GenericValue> &Args)
 {
+	if (TheInterpreter) {
+		errs() << "Interpreted program called abort()! Call stack:\n";
+		for (const auto &sf : TheInterpreter->ECStack()) {
+			if (sf.CurFunction)
+				errs() << "  " << llvm::demangle(sf.CurFunction->getName().str()) << "\n";
+		}
+		errs().flush();
+	}
 	// FIXME: should we report or raise here?
 	// report_fatal_error("Interpreted program raised SIGABRT");
 	raise(SIGABRT);

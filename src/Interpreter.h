@@ -800,6 +800,10 @@ private:  // Helper functions
   DECLARE_CUSTOM_OPCODE(Memmove);
   DECLARE_CUSTOM_OPCODE(Memset);
   DECLARE_CUSTOM_OPCODE(Sha256Compress);
+  DECLARE_CUSTOM_OPCODE(Blake3CompressInPlace);
+  DECLARE_CUSTOM_OPCODE(Blake3CompressXof);
+  DECLARE_CUSTOM_OPCODE(Gf256MulSlice);
+  DECLARE_CUSTOM_OPCODE(Gf256MulSliceXor);
 
   void callInternalFunction(Function *F, const std::vector<GenericValue> &ArgVals,
 			    const std::unique_ptr<EventDeps> &deps);
