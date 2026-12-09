@@ -22,7 +22,9 @@ run_genmc_discover() {
   [ -n "${RUST_TEST_FILTER:-}" ] && filter_args+=("--rust-test-filter=${RUST_TEST_FILTER}")
 
   local extra_flags=()
-  if [ "${RUSTMC_NATIVE:-0}" = "1" ]; then
+  if [ "${RUSTMC_DETHV:-0}" = "1" ]; then
+    extra_flags+=("--dethv")
+  elif [ "${RUSTMC_NATIVE:-0}" = "1" ]; then
     extra_flags+=("--native")
   fi
   if [ -n "${RUSTMC_EXTRA_GENMC_FLAGS:-}" ]; then

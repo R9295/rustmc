@@ -27,6 +27,7 @@
 #include "CombinatoricUtils.hpp"
 #include "GraphIterators.hpp"
 #include "Interpreter.h"
+#include "DetHVExecutionEngine.hpp"
 #include "NativeExecutionEngine.hpp"
 #include "Static/LLVMModule.hpp"
 #include "LabelVisitor.hpp"
@@ -66,8 +67,11 @@ GenMCDriver::GenMCDriver(std::shared_ptr<const Config> conf, std::unique_ptr<llv
 	if (hasBounder)
 		bounder = BoundDecider::create(getConf()->boundType);
 
-	/* Create the execution engine (native ORC JIT + fibers, or LLVM interpreter) */
-	if (getConf()->native) {
+	/* Create the execution engine (DetHV KVM, native ORC JIT + fibers, or LLVM interpreter) */
+	if (getConf()->dethv) {
+		EE = DetHVExecutionEngine::create(std::move(mod), std::move(modInfo), this,
+						  getConf(), getAddrAllocator());
+	} else if (getConf()->native) {
 		EE = NativeExecutionEngine::create(std::move(mod), std::move(modInfo), this,
 						   getConf(), getAddrAllocator());
 	} else {

@@ -122,24 +122,28 @@ auto RewriteFutexSyscallPass::run(Module &M, ModuleAnalysisManager &MAM) -> Pres
 	for (auto *CI : toRewrite) {
 		auto *sysnoConst = dyn_cast<ConstantInt>(CI->getArgOperand(0));
 		if (!sysnoConst) {
-			rewriteNonFutexSyscall(CI);
+			if (!futexOnly)
+				rewriteNonFutexSyscall(CI);
 			continue;
 		}
 		auto sysno = sysnoConst->getSExtValue();
 
 		if (sysno == NR_GETRANDOM && CI->arg_size() >= 4) {
-			rewriteGetrandomSyscall(M, CI);
+			if (!futexOnly)
+				rewriteGetrandomSyscall(M, CI);
 			continue;
 		}
 
 		if (sysno != NR_FUTEX) {
-			rewriteNonFutexSyscall(CI);
+			if (!futexOnly)
+				rewriteNonFutexSyscall(CI);
 			continue;
 		}
 
 		auto *opConst = dyn_cast<ConstantInt>(CI->getArgOperand(2));
 		if (!opConst) {
-			rewriteNonFutexSyscall(CI);
+			if (!futexOnly)
+				rewriteNonFutexSyscall(CI);
 			continue;
 		}
 		auto op = opConst->getZExtValue() & FUTEX_OP_MASK_;
@@ -148,7 +152,7 @@ auto RewriteFutexSyscallPass::run(Module &M, ModuleAnalysisManager &MAM) -> Pres
 			rewriteFutexWait(CI, assumeFn);
 		else if (op == FUTEX_WAKE_)
 			rewriteFutexWake(CI);
-		else
+		else if (!futexOnly)
 			rewriteNonFutexSyscall(CI);
 	}
 

@@ -71,6 +71,7 @@ Traces and a summary are written under target/rustmc/ in the crate.
 ENVIRONMENT:
     RUSTMC_HOME     Path to a RustMC source checkout (overrides asset lookup).
     RUSTMC_NATIVE=1 Use native JIT + fiber execution backend (full rustc -O3/SIMD).
+    RUSTMC_DETHV=1  Use DetHV KVM hypervisor-driven backend (100% deterministic OS/RNG/time/VFS).
 EOF
     exit 0
     ;;
@@ -178,7 +179,7 @@ PROJECT_NAME=$(printf '%s' "$PROJECT_NAME" | tr '-' '_')
 
 # Output locations (kept inside target/ so they are ignored & cleaned by cargo).
 OUT_ROOT="$CRATE_DIR/target/rustmc"
-if [ "${RUSTMC_NATIVE:-0}" = "1" ]; then
+if [ "${RUSTMC_NATIVE:-0}" = "1" ] || [ "${RUSTMC_DETHV:-0}" = "1" ]; then
   IR_TARGET="$OUT_ROOT/ir-native"
 else
   IR_TARGET="$OUT_ROOT/ir"

@@ -4,8 +4,8 @@
 # Single source of truth, sourced by tools/cargo-rustmc (the `cargo rustmc test`
 # front-end). Installed to $(pkgdatadir)/rustmc-config.sh by `make install`.
 
-if [ "${RUSTMC_NATIVE:-0}" = "1" ]; then
-  # Native execution mode: allow standard rustc MIR + LLVM -O3 optimizations
+if [ "${RUSTMC_NATIVE:-0}" = "1" ] || [ "${RUSTMC_DETHV:-0}" = "1" ]; then
+  # Native / DetHV execution mode: allow standard rustc MIR + LLVM -O3 optimizations
   # and SIMD/vectorization; keep only bitcode emission, fat LTO, panic=abort,
   # and overflow-checks=off.
   RUST_COMPILE_FLAGS=(

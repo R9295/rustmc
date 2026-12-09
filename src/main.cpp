@@ -21,6 +21,7 @@
 #include "Config.hpp"
 #include "DriverFactory.hpp"
 #include "Error.hpp"
+#include "DetHVExecutionEngine.hpp"
 #include "NativeExecutionEngine.hpp"
 #include "RustTestDiscovery.hpp"
 #include "Static/LLVMModule.hpp"
@@ -259,10 +260,15 @@ auto main(int argc, char **argv) -> int
 			return EVERIFY;
 	}
 
-	/* In --native mode, instrument and ORC-JIT compile the module ONCE up front
-	 * so every test (including forked per-test children) inherits the compiled
-	 * machine code via CoW with zero re-cloning and zero re-compilation. */
-	if (conf->native) {
+	/* In --native / --dethv modes, instrument and compile the module ONCE up
+	 * front so every test (including forked per-test children) reuses it with
+	 * zero re-cloning and zero re-compilation. */
+	if (conf->dethv) {
+		auto compiled = DetHVCompiledModule::compile(std::move(module), std::move(ctx),
+							     conf->programEntryFuns);
+		DetHVExecutionEngine::setPrebuiltModule(std::move(compiled));
+		modInfo.reset();
+	} else if (conf->native) {
 		auto compiled = NativeCompiledModule::compile(std::move(module), std::move(ctx),
 							      conf->programEntryFuns);
 		NativeExecutionEngine::setPrebuiltModule(std::move(compiled));
@@ -311,7 +317,7 @@ auto main(int argc, char **argv) -> int
 			/* Run verification with per-test timeout using fork */
 			auto pid = fork();
 			if (pid == 0) {
-				if (conf->native) {
+				if (conf->native || conf->dethv) {
 					res = GenMCDriver::verify(conf, nullptr, nullptr);
 				} else {
 					/* Child has its own copy of module via fork */
@@ -351,7 +357,7 @@ auto main(int argc, char **argv) -> int
 				}
 			}
 		} else {
-			if (conf->native) {
+			if (conf->native || conf->dethv) {
 				res = GenMCDriver::verify(conf, nullptr, nullptr);
 			} else if (isLast) {
 				res = GenMCDriver::verify(conf, std::move(module), std::move(modInfo));
@@ -380,6 +386,7 @@ auto main(int argc, char **argv) -> int
 	}
 
 	NativeExecutionEngine::setPrebuiltModule(nullptr);
+	DetHVExecutionEngine::setPrebuiltModule(nullptr);
 
 	/* TODO: Check globalContext.destroy() and llvm::shutdown() */
 	return overallResult;

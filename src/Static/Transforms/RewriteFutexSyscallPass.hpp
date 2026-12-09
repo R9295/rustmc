@@ -25,7 +25,11 @@ using namespace llvm;
 
 class RewriteFutexSyscallPass : public PassInfoMixin<RewriteFutexSyscallPass> {
 public:
+	explicit RewriteFutexSyscallPass(bool futexOnly = false) : futexOnly(futexOnly) {}
 	auto run(Module &M, ModuleAnalysisManager &MAM) -> PreservedAnalyses;
+
+private:
+	bool futexOnly = false;
 };
 
 #endif /* GENMC_REWRITE_FUTEX_SYSCALL_PASS_HPP */

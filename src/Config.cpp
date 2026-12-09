@@ -120,6 +120,9 @@ static llvm::cl::opt<bool>
 static llvm::cl::opt<bool>
 	clNative("native", llvm::cl::cat(clGeneral),
 		 llvm::cl::desc("Execute natively via LLVM instrumentation + ORC JIT + cooperative fibers"));
+static llvm::cl::opt<bool>
+	clDetHV("dethv", llvm::cl::cat(clGeneral),
+		llvm::cl::desc("Execute natively inside DetHV KVM hypervisor (100% deterministic syscalls/clocks/RNG/VFS/snapshots)"));
 
 /*** Persistency options ***/
 
@@ -396,11 +399,13 @@ void Config::checkConfigOptions() const
 		clSchedulePolicy = SchedulePolicy::ltr;
 	}
 
-	if (clNative) {
+	if (clNative || clDetHV) {
+		if (clNative && clDetHV)
+			ERROR("--native and --dethv are mutually exclusive.\n");
 		if (clModelType == ModelType::IMM)
-			ERROR("--native is not supported under --imm (dependency-tracking model).\n");
+			ERROR("--native/--dethv is not supported under --imm (dependency-tracking model).\n");
 		if (clPersevere)
-			ERROR("--native is not supported with --persevere.\n");
+			ERROR("--native/--dethv is not supported with --persevere.\n");
 		clDisableInstructionCaching = true;
 	}
 
@@ -438,6 +443,7 @@ void Config::saveConfigOptions()
 	ipr = !clDisableIPR;
 	disableStopOnSystemError = clDisableStopOnSystemError;
 	native = clNative;
+	dethv = clDetHV;
 
 	/* Save persistency options */
 	persevere = clPersevere;

@@ -1,0 +1,8 @@
+build/
+agave/
+farf/
+fandango-rs/
+validator-harness/
+*.dhvs
+*.o
+*.bin

@@ -78,8 +78,10 @@ static std::string getFilenameFromDILoc(const DebugLoc &DL)
 
 class NativeInstrumenter {
 public:
-	NativeInstrumenter(Module &M, const std::vector<std::string> &entryFunNames)
-		: M(M), Ctx(M.getContext()), DL(M.getDataLayout()), entryFunNames(entryFunNames)
+	NativeInstrumenter(Module &M, const std::vector<std::string> &entryFunNames,
+			   bool forDetHV)
+		: M(M), Ctx(M.getContext()), DL(M.getDataLayout()), entryFunNames(entryFunNames),
+		  forDetHV(forDetHV)
 	{
 		meta.locTable.push_back({0, ""}); /* locId 0 = unknown */
 		declareRuntimeFunctions();
@@ -87,6 +89,18 @@ public:
 
 	NativeInstrumentMeta run()
 	{
+		/* 0. In DetHV guest ELF mode, rename any defined user `main` so the
+		 *    DetHVGuestRuntime C stub can own the real ELF entrypoint `main`. */
+		if (forDetHV) {
+			if (auto *mainF = M.getFunction("main")) {
+				if (!mainF->isDeclaration()) {
+					mainF->setName("__genmc_user_main");
+					mainF->setLinkage(GlobalValue::InternalLinkage);
+					renamedMain = true;
+				}
+			}
+		}
+
 		/* 1. Name all unnamed globals so every global has a unique symbol/name,
 		 *    and ensure mutable globals are at least 8-byte aligned to match
 		 *    GenMC's 8-byte word coherence buckets (SAddr::align()). */
@@ -141,7 +155,7 @@ public:
 			if (F.isDeclaration())
 				continue;
 			auto name = F.getName();
-			if (name.starts_with("__genmc_"))
+			if (name.starts_with("__genmc_") && name != "__genmc_user_main")
 				continue;
 			funcsToInstrument.push_back(&F);
 		}
@@ -178,6 +192,8 @@ private:
 	LLVMContext &Ctx;
 	const DataLayout &DL;
 	std::vector<std::string> entryFunNames;
+	bool forDetHV = false;
+	bool renamedMain = false;
 	NativeInstrumentMeta meta;
 
 	/* Whether input IR attaches !noundef to definite loads (rustc) */
@@ -204,6 +220,12 @@ private:
 	FunctionCallee fnMemcpy;
 	FunctionCallee fnMemmove;
 	FunctionCallee fnMemset;
+	FunctionCallee fnBcmp;
+	FunctionCallee fnMemchr;
+	FunctionCallee fnMemrchr;
+	FunctionCallee fnStrcmp;
+	FunctionCallee fnStrncmp;
+	FunctionCallee fnRealloc;
 	FunctionCallee fnFrameEnter;
 	FunctionCallee fnFrameExit;
 	FunctionCallee fnAlloca;
@@ -252,6 +274,26 @@ private:
 		fnMemset = M.getOrInsertFunction(
 			"__genmc_rt_memset",
 			FunctionType::get(ptrTy, {ptrTy, i8Ty, i64Ty, i32Ty}, false));
+		if (forDetHV) {
+			fnBcmp = M.getOrInsertFunction(
+				"__genmc_rt_bcmp",
+				FunctionType::get(i32Ty, {ptrTy, ptrTy, i64Ty}, false));
+			fnMemchr = M.getOrInsertFunction(
+				"__genmc_rt_memchr",
+				FunctionType::get(ptrTy, {ptrTy, i32Ty, i64Ty}, false));
+			fnMemrchr = M.getOrInsertFunction(
+				"__genmc_rt_memrchr",
+				FunctionType::get(ptrTy, {ptrTy, i32Ty, i64Ty}, false));
+			fnStrcmp = M.getOrInsertFunction(
+				"__genmc_rt_strcmp",
+				FunctionType::get(i32Ty, {ptrTy, ptrTy}, false));
+			fnStrncmp = M.getOrInsertFunction(
+				"__genmc_rt_strncmp",
+				FunctionType::get(i32Ty, {ptrTy, ptrTy, i64Ty}, false));
+			fnRealloc = M.getOrInsertFunction(
+				"__genmc_rt_realloc",
+				FunctionType::get(ptrTy, {ptrTy, i64Ty}, false));
+		}
 		fnFrameEnter = M.getOrInsertFunction(
 			"__genmc_rt_frame_enter",
 			FunctionType::get(i64Ty, {}, false));
@@ -959,8 +1001,16 @@ private:
 						trapCalls.push_back(CI);
 				} else if (auto *callee = CI->getCalledFunction()) {
 					auto name = callee->getName();
-					if (name == "memcpy" || name == "memmove" || name == "memset")
+					if (name == "memcpy" || name == "memmove" ||
+					    name == "memset") {
 						memLibCalls.push_back(CI);
+					} else if (forDetHV && callee->isDeclaration() &&
+						   (name == "realloc" || name == "bcmp" ||
+						    name == "memcmp" || name == "memchr" ||
+						    name == "memrchr" || name == "strcmp" ||
+						    name == "strncmp")) {
+						memLibCalls.push_back(CI);
+					}
 				}
 			} else if (auto *RI = dyn_cast<ReturnInst>(&I)) {
 				returns.push_back(RI);
@@ -1195,32 +1245,83 @@ private:
 			MI->eraseFromParent();
 		}
 
-		/* Step J: Redirect direct calls to memcpy/memmove/memset to our runtime. */
+		/* Step J: Redirect direct calls to memcpy/memmove/memset (and in DetHV
+		 * mode, external realloc/bcmp/memcmp/memchr/memrchr/strcmp/strncmp). */
 		for (CallInst *CI : memLibCalls) {
 			auto name = CI->getCalledFunction()->getName();
-			if (CI->arg_size() < 3)
-				continue;
 			IRBuilder<> B(CI);
 			uint32_t locId = getLocId(CI);
-			Value *dst = normalizePtr(B, CI->getArgOperand(0));
-			Value *len = CI->getArgOperand(2);
-			Value *len64 = len->getType()->isIntegerTy(64)
-					       ? len
-					       : B.CreateZExt(len, i64Ty);
 			Value *ret = nullptr;
-			if (name == "memcpy") {
-				Value *src = normalizePtr(B, CI->getArgOperand(1));
-				ret = B.CreateCall(fnMemcpy,
-						   {dst, src, len64, ConstantInt::get(i32Ty, locId)});
-			} else if (name == "memmove") {
-				Value *src = normalizePtr(B, CI->getArgOperand(1));
-				ret = B.CreateCall(fnMemmove,
-						   {dst, src, len64, ConstantInt::get(i32Ty, locId)});
-			} else if (name == "memset") {
-				Value *v = CI->getArgOperand(1);
-				Value *v8 = v->getType()->isIntegerTy(8) ? v : B.CreateTrunc(v, i8Ty);
-				ret = B.CreateCall(fnMemset,
-						   {dst, v8, len64, ConstantInt::get(i32Ty, locId)});
+			if (name == "memcpy" || name == "memmove" || name == "memset") {
+				if (CI->arg_size() < 3)
+					continue;
+				Value *dst = normalizePtr(B, CI->getArgOperand(0));
+				Value *len = CI->getArgOperand(2);
+				Value *len64 = len->getType()->isIntegerTy(64)
+						       ? len
+						       : B.CreateZExt(len, i64Ty);
+				if (name == "memcpy") {
+					Value *src = normalizePtr(B, CI->getArgOperand(1));
+					ret = B.CreateCall(
+						fnMemcpy,
+						{dst, src, len64, ConstantInt::get(i32Ty, locId)});
+				} else if (name == "memmove") {
+					Value *src = normalizePtr(B, CI->getArgOperand(1));
+					ret = B.CreateCall(
+						fnMemmove,
+						{dst, src, len64, ConstantInt::get(i32Ty, locId)});
+				} else if (name == "memset") {
+					Value *v = CI->getArgOperand(1);
+					Value *v8 = v->getType()->isIntegerTy(8)
+							    ? v
+							    : B.CreateTrunc(v, i8Ty);
+					ret = B.CreateCall(
+						fnMemset,
+						{dst, v8, len64, ConstantInt::get(i32Ty, locId)});
+				}
+			} else if (forDetHV && name == "realloc" && CI->arg_size() >= 2) {
+				Value *p = normalizePtr(B, CI->getArgOperand(0));
+				Value *sz = CI->getArgOperand(1);
+				Value *sz64 = sz->getType()->isIntegerTy(64)
+						      ? sz
+						      : B.CreateZExt(sz, i64Ty);
+				ret = B.CreateCall(fnRealloc, {p, sz64});
+			} else if (forDetHV && (name == "bcmp" || name == "memcmp") &&
+				   CI->arg_size() >= 3) {
+				Value *a = normalizePtr(B, CI->getArgOperand(0));
+				Value *b = normalizePtr(B, CI->getArgOperand(1));
+				Value *n = CI->getArgOperand(2);
+				Value *n64 = n->getType()->isIntegerTy(64)
+						     ? n
+						     : B.CreateZExt(n, i64Ty);
+				ret = B.CreateCall(fnBcmp, {a, b, n64});
+			} else if (forDetHV && (name == "memchr" || name == "memrchr") &&
+				   CI->arg_size() >= 3) {
+				Value *s = normalizePtr(B, CI->getArgOperand(0));
+				Value *c = CI->getArgOperand(1);
+				Value *c32 = c->getType()->isIntegerTy(32)
+						     ? c
+						     : B.CreateSExtOrTrunc(c, i32Ty);
+				Value *n = CI->getArgOperand(2);
+				Value *n64 = n->getType()->isIntegerTy(64)
+						     ? n
+						     : B.CreateZExt(n, i64Ty);
+				ret = B.CreateCall(name == "memchr" ? fnMemchr : fnMemrchr,
+						   {s, c32, n64});
+			} else if (forDetHV && name == "strcmp" && CI->arg_size() >= 2) {
+				Value *a = normalizePtr(B, CI->getArgOperand(0));
+				Value *b = normalizePtr(B, CI->getArgOperand(1));
+				ret = B.CreateCall(fnStrcmp, {a, b});
+			} else if (forDetHV && name == "strncmp" && CI->arg_size() >= 3) {
+				Value *a = normalizePtr(B, CI->getArgOperand(0));
+				Value *b = normalizePtr(B, CI->getArgOperand(1));
+				Value *n = CI->getArgOperand(2);
+				Value *n64 = n->getType()->isIntegerTy(64)
+						     ? n
+						     : B.CreateZExt(n, i64Ty);
+				ret = B.CreateCall(fnStrncmp, {a, b, n64});
+			} else {
+				continue;
 			}
 			if (!CI->getType()->isVoidTy() && ret)
 				CI->replaceAllUsesWith(ret);
@@ -1287,18 +1388,25 @@ private:
 			return argvGV;
 		};
 
+		std::vector<Constant *> entryWrappers;
+		entryWrappers.reserve(entryFunNames.size());
+
 		for (size_t idx = 0; idx < entryFunNames.size(); ++idx) {
 			const auto &entryName = entryFunNames[idx];
-			Function *entryF = M.getFunction(entryName);
+			std::string lookupName =
+				(renamedMain && entryName == "main") ? "__genmc_user_main" : entryName;
+			Function *entryF = M.getFunction(lookupName);
 			ERROR_ON(!entryF, "NativeInstrumentPass: Could not find entry function '" +
 						  entryName + "'!\n");
 
 			std::string wrapperSym = "__genmc_entry_wrapper_" + std::to_string(idx);
 			meta.entryWrapperMap[entryName] = wrapperSym;
+			meta.entryIndexMap[entryName] = static_cast<uint32_t>(idx);
 
 			auto *wrapperF = Function::Create(FunctionType::get(voidTy, {}, false),
 							  GlobalValue::ExternalLinkage, wrapperSym,
 							  &M);
+			entryWrappers.push_back(wrapperF);
 			auto *BB = BasicBlock::Create(Ctx, "entry", wrapperF);
 			IRBuilder<> B(BB);
 
@@ -1338,6 +1446,18 @@ private:
 				entryCall->setCallingConv(entryF->getCallingConv());
 			B.CreateRetVoid();
 		}
+
+		auto *i64Ty = Type::getInt64Ty(Ctx);
+		auto *entryArrTy = ArrayType::get(ptrTy, entryWrappers.size());
+		new GlobalVariable(M, entryArrTy, true, GlobalValue::ExternalLinkage,
+				   ConstantArray::get(entryArrTy, entryWrappers),
+				   "__genmc_entry_table");
+		new GlobalVariable(M, i64Ty, true, GlobalValue::ExternalLinkage,
+				   ConstantInt::get(i64Ty, entryWrappers.size()),
+				   "__genmc_entry_count");
+		new GlobalVariable(M, i64Ty, true, GlobalValue::ExternalLinkage,
+				   ConstantInt::get(i64Ty, meta.tlsBlockSize),
+				   "__genmc_tls_block_size");
 	}
 
 	void emitDescriptorTables()
@@ -1359,7 +1479,8 @@ private:
 			if (GV.hasAppendingLinkage())
 				continue;
 			auto name = GV.getName();
-			if (name.starts_with("llvm."))
+			if (name.starts_with("llvm.") || name == "__genmc_entry_table" ||
+			    name == "__genmc_entry_count" || name == "__genmc_tls_block_size")
 				continue;
 			if (!GV.getValueType()->isSized())
 				continue;
@@ -1436,8 +1557,9 @@ private:
 } /* anonymous namespace */
 
 NativeInstrumentMeta instrumentModuleForNative(Module &M,
-					       const std::vector<std::string> &entryFunNames)
+					       const std::vector<std::string> &entryFunNames,
+					       bool forDetHV)
 {
-	NativeInstrumenter inst(M, entryFunNames);
+	NativeInstrumenter inst(M, entryFunNames, forDetHV);
 	return inst.run();
 }

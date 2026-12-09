@@ -63,6 +63,8 @@ libgenmc_a_SOURCES = \
   src/ExecutionEngineBase.hpp \
   src/ExecutionGraph.cpp src/ExecutionGraph.hpp \
   src/ExternalFunctions.cpp \
+  src/DetHVExecutionEngine.cpp src/DetHVExecutionEngine.hpp \
+  src/DetHVProtocol.h \
   src/NativeExecutionEngine.cpp src/NativeExecutionEngine.hpp \
   src/Static/Transforms/NativeInstrumentPass.cpp src/Static/Transforms/NativeInstrumentPass.hpp \
   src/Static/Transforms/FunctionInlinerPass.cpp src/Static/Transforms/FunctionInlinerPass.hpp \
@@ -117,10 +119,26 @@ libgenmc_a_SOURCES = \
   src/View.hpp src/View.cpp \
   src/VSet.hpp src/VSet.tcc
 
-AM_CXXFLAGS = -DINCLUDE_DIR=\"$(pkgincludedir)/$(pkg)/include\" -DSRC_INCLUDE_DIR=\"$(abs_top_srcdir)/include\" $(COVERAGE_CXXFLAGS) -fexceptions
+nodist_libgenmc_a_SOURCES = src/DetHVGuestRuntimeEmbed.cpp
+BUILT_SOURCES = src/DetHVGuestRuntimeEmbed.cpp
+CLEANFILES = src/DetHVGuestRuntime.o src/DetHVGuestRuntimeEmbed.cpp
+
+src/DetHVGuestRuntime.o: $(top_srcdir)/src/DetHVGuestRuntime.c $(top_srcdir)/src/DetHVProtocol.h
+	gcc -O2 -fno-stack-protector -I$(top_srcdir)/src -c $< -o $@
+
+src/DetHVGuestRuntimeEmbed.cpp: src/DetHVGuestRuntime.o
+	python3 -c 'd=open("src/DetHVGuestRuntime.o","rb").read(); \
+		print("#include <cstddef>\n#include <cstdint>\nextern \"C\" {\nextern const size_t genmc_dethv_guest_rt_o_len = %d;\nextern const uint8_t genmc_dethv_guest_rt_o[] = {" % len(d)); \
+		print(",".join("0x%02x" % b for b in d)); \
+		print("};\n}")' > $@
+
+$(top_srcdir)/third_party/dethv/build/libdethv.a:
+	$(MAKE) -C $(top_srcdir)/third_party/dethv build/libdethv.a
+
+AM_CXXFLAGS = -DINCLUDE_DIR=\"$(pkgincludedir)/$(pkg)/include\" -DSRC_INCLUDE_DIR=\"$(abs_top_srcdir)/include\" -I$(top_srcdir)/third_party/dethv/include $(COVERAGE_CXXFLAGS) -fexceptions
 bin_PROGRAMS = genmc
 genmc_SOURCES = src/main.cpp
-genmc_LDADD = libgenmc.a -lpthread $(COVERAGE_LDFLAGS)
+genmc_LDADD = libgenmc.a $(top_srcdir)/third_party/dethv/build/libdethv.a -lpthread $(COVERAGE_LDFLAGS)
 
 # RustMC `cargo rustmc test` front-end and the data it needs at run time.
 # cargo-rustmc lands on PATH; the override, config, and pipeline library land

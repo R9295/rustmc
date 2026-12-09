@@ -45,16 +45,22 @@ struct NativeInstrumentMeta {
 	uint64_t tlsBlockSize = 0;
 	std::vector<std::pair<int, std::string>> locTable; /* locId -> (line, file) */
 	std::unordered_map<std::string, std::string> entryWrapperMap; /* entryFun -> wrapperSym */
+	std::unordered_map<std::string, uint32_t> entryIndexMap;      /* entryFun -> table idx */
 };
 
-/* Instruments M in-place for native execution supporting one or more entry functions. */
+/* Instruments M in-place for native execution supporting one or more entry functions.
+ * When forDetHV is true, renames any defined user `main` to `__genmc_user_main`,
+ * redirects external libc memory/realloc calls to `__genmc_rt_*`, and emits
+ * `@__genmc_entry_table` / `@__genmc_entry_count` / `@__genmc_tls_block_size`. */
 NativeInstrumentMeta instrumentModuleForNative(llvm::Module &M,
-					       const std::vector<std::string> &entryFunNames);
+					       const std::vector<std::string> &entryFunNames,
+					       bool forDetHV = false);
 
 inline NativeInstrumentMeta instrumentModuleForNative(llvm::Module &M,
-						      const std::string &entryFunName)
+						      const std::string &entryFunName,
+						      bool forDetHV = false)
 {
-	return instrumentModuleForNative(M, std::vector<std::string>{entryFunName});
+	return instrumentModuleForNative(M, std::vector<std::string>{entryFunName}, forDetHV);
 }
 
 #endif /* __NATIVE_INSTRUMENT_PASS_HPP__ */

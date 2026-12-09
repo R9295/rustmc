@@ -54,11 +54,13 @@ void replaceFunWithNop(Module &M, std::string name)
 
 auto DefineLibcFunsPass::run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses
 {
-	replaceFunWithNop(M, "fclose");
-	replaceFunWithNop(M, "fopen");
-	replaceFunWithNop(M, "fflush");
-	replaceFunWithNop(M, "fprintf");
-	replaceFunWithNop(M, "mkdir");
+	if (!keepRealStdio) {
+		replaceFunWithNop(M, "fclose");
+		replaceFunWithNop(M, "fopen");
+		replaceFunWithNop(M, "fflush");
+		replaceFunWithNop(M, "fprintf");
+		replaceFunWithNop(M, "mkdir");
+	}
 
 	/* LLVM -O3 lowers memcmp(...) == 0 to bcmp(...). Redirect bcmp to the
 	 * modelled memcmp implementation so it never falls through to native

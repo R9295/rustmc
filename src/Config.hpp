@@ -59,6 +59,7 @@ public:
 	bool ipr;
 	bool disableStopOnSystemError;
 	bool native;
+	bool dethv;
 
 	/*** Persistency options ***/
 	bool persevere;

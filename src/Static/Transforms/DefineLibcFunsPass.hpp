@@ -27,7 +27,11 @@ using namespace llvm;
 
 class DefineLibcFunsPass : public PassInfoMixin<DefineLibcFunsPass> {
 public:
+	explicit DefineLibcFunsPass(bool keepRealStdio = false) : keepRealStdio(keepRealStdio) {}
 	auto run(Module &M, ModuleAnalysisManager &AM) -> PreservedAnalyses;
+
+private:
+	bool keepRealStdio = false;
 };
 
 #endif /* GENMC_DEFINE_LIBC_FUNS_PASS_HPP */

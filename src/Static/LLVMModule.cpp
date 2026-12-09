@@ -784,13 +784,81 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 		}
 	}
 
+	/* In --dethv mode, DetHV KVM provides full deterministic Linux syscalls,
+	 * virtual clocks, PRNG (getrandom/urandom/RDRAND), VFS, and sockets. Strip
+	 * the interpreter's fake OS/nondet stubs from globals_override.ll so the
+	 * guest ELF calls real glibc -> DetHV KVM instead of returning zeros. */
+	if (conf->dethv) {
+		static const char *dethvHostLibcFuns[] = {
+			"getrandom",        "dlsym",
+			"clock_gettime",    "open64",
+			"sched_getaffinity", "sysconf",
+			"getenv",           "getpid",
+			"getuid",           "getauxval",
+			"isatty",           "madvise",
+			"pthread_setname_np", "sched_yield",
+			"__errno_location",
+		};
+		for (const char *fnName : dethvHostLibcFuns) {
+			if (auto *F = mod.getFunction(fnName)) {
+				if (!F->isDeclaration()) {
+					F->deleteBody();
+					F->setLinkage(llvm::GlobalValue::ExternalLinkage);
+				}
+			}
+		}
+
+		/* globals_override.ll also defines dummy `global i8 0` placeholders
+		 * for weak-linked glibc functions (e.g. statx, copy_file_range) so
+		 * the legacy interpreter can link. In DetHV, jumping to a `.bss`
+		 * global faults on NX; replace them with real extern_weak Function
+		 * declarations so glibc resolves them (or NULL -> syscall fallback). */
+		static const char *dethvWeakLibcFuns[] = {
+			"statx",
+			"copy_file_range",
+			"pidfd_spawnp",
+			"pidfd_getpid",
+			"posix_spawn_file_actions_addchdir_np",
+		};
+		for (const char *fnName : dethvWeakLibcFuns) {
+			if (auto *GV = mod.getGlobalVariable(fnName)) {
+				llvm::FunctionType *FTy = nullptr;
+				for (auto *U : GV->users()) {
+					if (auto *CB = llvm::dyn_cast<llvm::CallBase>(U)) {
+						if (CB->getCalledOperand() == GV) {
+							FTy = CB->getFunctionType();
+							break;
+						}
+					}
+				}
+				if (!FTy) {
+					FTy = llvm::FunctionType::get(
+						llvm::Type::getInt32Ty(mod.getContext()), {}, true);
+				}
+				GV->setName(std::string("__genmc_dead_stub_") + fnName);
+				auto *F = llvm::Function::Create(
+					FTy, llvm::GlobalValue::ExternalWeakLinkage, fnName, &mod);
+				GV->replaceAllUsesWith(F);
+				GV->eraseFromParent();
+			}
+		}
+
+		/* Use glibc's real `environ` populated by DetHV's ELF loader. */
+		if (auto *envGV = mod.getGlobalVariable("environ")) {
+			if (!envGV->isDeclaration()) {
+				envGV->setInitializer(nullptr);
+				envGV->setLinkage(llvm::GlobalValue::ExternalLinkage);
+			}
+		}
+	}
+
 	/* Run pre-DCE passes + Internalize + GlobalDCE first */
 	{
 		llvm::ModulePassManager dceMGR;
 		dceMGR.addPass(BypassRustRuntimePass());
 		dceMGR.addPass(FixRustAllocLTOPass());
-		dceMGR.addPass(RewriteFutexSyscallPass());
-		dceMGR.addPass(DefineLibcFunsPass());
+		dceMGR.addPass(RewriteFutexSyscallPass(/*futexOnly=*/conf->dethv));
+		dceMGR.addPass(DefineLibcFunsPass(/*keepRealStdio=*/conf->dethv));
 
 		std::unordered_set<std::string> keep;
 		if (!conf->programEntryFun.empty())
@@ -815,7 +883,7 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 	}
 	logPhase("after GlobalDCE");
 
-	if (lowerRustMutexes(mod, traceTransform, conf->native)) {
+	if (lowerRustMutexes(mod, traceTransform, conf->native || conf->dethv)) {
 		llvm::ModulePassManager postMutexDce;
 		postMutexDce.addPass(llvm::GlobalDCEPass());
 		postMutexDce.run(mod, mam);
@@ -855,7 +923,7 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 		logPhase(name);
 	};
 
-	if (!conf->native) {
+	if (!conf->native && !conf->dethv) {
 		runFpm("after ExpandReductionsPass", llvm::ExpandReductionsPass());
 		{
 			ScalarizerPassOptions opts;
