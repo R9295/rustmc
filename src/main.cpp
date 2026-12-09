@@ -269,8 +269,9 @@ auto main(int argc, char **argv) -> int
 		DetHVExecutionEngine::setPrebuiltModule(std::move(compiled));
 		modInfo.reset();
 	} else if (conf->native) {
-		auto compiled = NativeCompiledModule::compile(std::move(module), std::move(ctx),
-							      conf->programEntryFuns);
+		auto compiled = NativeCompiledModule::compile(
+			std::move(module), std::move(ctx), conf->programEntryFuns,
+			conf->noopThreads);
 		NativeExecutionEngine::setPrebuiltModule(std::move(compiled));
 		modInfo.reset();
 	}

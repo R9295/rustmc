@@ -54,6 +54,7 @@ struct NativeThread {
 	bool blocked = false;
 	bool atLoad = false;
 	unsigned int globalInstructions = 0;
+	unsigned int noopThreadDepth = 0;
 	MyRNG rng{seed};
 
 	/* Escaping stack allocas (SAddr) allocated in active frames of this thread */
@@ -86,7 +87,8 @@ struct NativeCompiledModule {
 
 	static std::shared_ptr<NativeCompiledModule>
 	compile(std::unique_ptr<llvm::Module> M, std::unique_ptr<llvm::LLVMContext> Ctx,
-		const std::vector<std::string> &entryFuns);
+		const std::vector<std::string> &entryFuns,
+		const std::vector<std::string> &noopThreads = {});
 };
 
 class NativeExecutionEngine : public ExecutionEngineBase {
@@ -151,7 +153,9 @@ public:
 	uint64_t rtCmpXchg(void *ptr, uint64_t cmpVal, uint64_t newVal, uint32_t size,
 			   int succOrd, int failOrd, int atype, uint8_t *okOut, uint32_t locId);
 	uint64_t rtAtomicRMW(void *ptr, uint64_t val, uint32_t size, int op, int ord, int atype,
-			     uint32_t locId);
+			     uint32_t locId, uint32_t wattr);
+	void rtNoopThreadEnter();
+	void rtNoopThreadExit();
 	void rtFence(int ord, uint32_t locId);
 	void *rtMemcpy(void *dst, const void *src, uint64_t len, uint32_t locId);
 	void *rtMemmove(void *dst, const void *src, uint64_t len, uint32_t locId);

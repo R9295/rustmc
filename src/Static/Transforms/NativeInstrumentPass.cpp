@@ -4,6 +4,7 @@
 
 #include "NativeInstrumentPass.hpp"
 #include "../../Error.hpp"
+#include "../../EventAttr.hpp"
 #include "../../MemAccess.hpp"
 
 #include <llvm/Demangle/Demangle.h>
@@ -76,12 +77,63 @@ static std::string getFilenameFromDILoc(const DebugLoc &DL)
 	return res;
 }
 
+static std::string demangleClean(StringRef rawRef)
+{
+	std::string raw = rawRef.str();
+	auto dot = raw.rfind('.');
+	if (dot != std::string::npos && dot + 1 < raw.size() &&
+	    std::all_of(raw.begin() + dot + 1, raw.end(),
+			[](unsigned char c) { return std::isdigit(c); }))
+		raw.resize(dot);
+	return llvm::demangle(raw);
+}
+
+static bool isArcRefcountName(const std::string &dem)
+{
+	bool isArc = dem.starts_with("<alloc::rcs::arc::Arc<") ||
+		     dem.starts_with("<alloc::sync::Arc<");
+	return isArc && (dem.ends_with(" as core::ops::drop::Drop>::drop") ||
+			 dem.ends_with(" as core::clone::Clone>::clone") ||
+			 dem.ends_with(">::increment_strong_count") ||
+			 dem.ends_with(">::increment_strong_count_in") ||
+			 dem.ends_with(">::decrement_strong_count") ||
+			 dem.ends_with(">::decrement_strong_count_in") ||
+			 dem.ends_with(" as arc_swap::ref_cnt::RefCnt>::inc"));
+}
+
+static bool isArcRefcountInst(const AtomicRMWInst *RMW)
+{
+	auto op = RMW->getOperation();
+	if (op != AtomicRMWInst::Add && op != AtomicRMWInst::Sub)
+		return false;
+	auto *ci = dyn_cast<ConstantInt>(RMW->getValOperand());
+	if (!ci || ci->getZExtValue() != 1)
+		return false;
+	if (const Function *F = RMW->getFunction()) {
+		if (isArcRefcountName(demangleClean(F->getName())))
+			return true;
+	}
+	/* Also inspect inlined debug scopes (under -O3, Arc::clone/drop are often inlined). */
+	for (const DILocation *loc = RMW->getDebugLoc().get(); loc; loc = loc->getInlinedAt()) {
+		if (auto *scope = loc->getScope()) {
+			if (auto *sp = scope->getSubprogram()) {
+				StringRef sym = sp->getLinkageName();
+				if (sym.empty())
+					sym = sp->getName();
+				if (!sym.empty() && isArcRefcountName(demangleClean(sym)))
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
 class NativeInstrumenter {
 public:
 	NativeInstrumenter(Module &M, const std::vector<std::string> &entryFunNames,
-			   bool forDetHV)
+			   bool forDetHV, const std::vector<std::string> &noopThreads)
 		: M(M), Ctx(M.getContext()), DL(M.getDataLayout()), entryFunNames(entryFunNames),
-		  forDetHV(forDetHV)
+		  forDetHV(forDetHV), noopThreads(noopThreads)
 	{
 		meta.locTable.push_back({0, ""}); /* locId 0 = unknown */
 		declareRuntimeFunctions();
@@ -119,6 +171,11 @@ public:
 
 		/* 3. Intercept Rust panic / abort entrypoints. */
 		interceptPanicsAndAborts();
+
+		/* 3b. Short-circuit JoinInner<()>::join for --noop-threads sentinel TIDs
+		 *     so inlined Drop::drop impls (e.g. BgThreads/ReadOnlyAccountsCache)
+		 *     succeed with Ok(()) instead of panicking on Packet::Arc::is_unique. */
+		guardNoopThreadJoins();
 
 		/* 4. Inline small pure (non-atomic, non-spawning) leaf helpers and
 		 *    promote local aggregates to registers before instrumentation. */
@@ -194,6 +251,7 @@ private:
 	std::vector<std::string> entryFunNames;
 	bool forDetHV = false;
 	bool renamedMain = false;
+	std::vector<std::string> noopThreads;
 	NativeInstrumentMeta meta;
 
 	/* Whether input IR attaches !noundef to definite loads (rustc) */
@@ -216,6 +274,7 @@ private:
 	FunctionCallee fnStoreBytes;
 	FunctionCallee fnCmpXchg;
 	FunctionCallee fnAtomicRMW;
+	FunctionCallee fnAtomicRMWAttr;
 	FunctionCallee fnFence;
 	FunctionCallee fnMemcpy;
 	FunctionCallee fnMemmove;
@@ -232,6 +291,86 @@ private:
 	FunctionCallee fnTlsAddr;
 	FunctionCallee fnRustPanic;
 	FunctionCallee fnAbort;
+	FunctionCallee fnNoopThreadEnter;
+	FunctionCallee fnNoopThreadExit;
+
+	bool matchesNoopThreads(const std::string &dem) const
+	{
+		for (const auto &pat : noopThreads) {
+			if (!pat.empty() && dem.find(pat) != std::string::npos)
+				return true;
+		}
+		return false;
+	}
+
+	bool callInlinedInNoopThread(const CallInst *CI) const
+	{
+		if (noopThreads.empty())
+			return false;
+		for (const DILocation *loc = CI->getDebugLoc().get(); loc;
+		     loc = loc->getInlinedAt()) {
+			if (auto *scope = loc->getScope()) {
+				if (auto *sp = scope->getSubprogram()) {
+					StringRef sym = sp->getLinkageName();
+					if (sym.empty())
+						sym = sp->getName();
+					if (!sym.empty() && matchesNoopThreads(demangleClean(sym)))
+						return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	void guardNoopThreadJoins()
+	{
+		if (forDetHV || noopThreads.empty())
+			return;
+		for (auto &F : M) {
+			if (F.isDeclaration())
+				continue;
+			auto dem = demangleClean(F.getName());
+			if (dem != "<std::thread::lifecycle::JoinInner<()>>::join" &&
+			    dem != "<std::thread::join_handle::JoinHandle<()>>::join")
+				continue;
+			auto *stTy = dyn_cast<StructType>(F.getReturnType());
+			if (!stTy || stTy->getNumElements() != 2 ||
+			    !stTy->getElementType(0)->isPointerTy() ||
+			    !stTy->getElementType(1)->isPointerTy())
+				continue;
+
+			CallInst *joinCall = nullptr;
+			for (auto &I : instructions(F)) {
+				if (auto *CI = dyn_cast<CallInst>(&I)) {
+					if (auto *callee = CI->getCalledFunction()) {
+						auto name = callee->getName();
+						if ((name == "pthread_join" ||
+						     name == "__VERIFIER_thread_join") &&
+						    CI->arg_size() >= 1 &&
+						    CI->getArgOperand(0)->getType()->isIntegerTy()) {
+							joinCall = CI;
+							break;
+						}
+					}
+				}
+			}
+			if (!joinCall)
+				continue;
+
+			BasicBlock *origBB = joinCall->getParent();
+			BasicBlock *realJoinBB = origBB->splitBasicBlock(joinCall, "real.join");
+			BasicBlock *noopRetBB = BasicBlock::Create(Ctx, "noop.join.ret", &F);
+			IRBuilder<> RetB(noopRetBB);
+			RetB.CreateRet(Constant::getNullValue(stTy));
+
+			origBB->getTerminator()->eraseFromParent();
+			IRBuilder<> CmpB(origBB);
+			Value *tidVal = joinCall->getArgOperand(0);
+			Value *isNoop = CmpB.CreateICmpEQ(
+				tidVal, ConstantInt::get(tidVal->getType(), 0x7FFF0000ULL));
+			CmpB.CreateCondBr(isNoop, noopRetBB, realJoinBB);
+		}
+	}
 
 	void declareRuntimeFunctions()
 	{
@@ -261,7 +400,20 @@ private:
 					  false));
 		fnAtomicRMW = M.getOrInsertFunction(
 			"__genmc_rt_atomicrmw",
-			FunctionType::get(i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty}, false));
+			FunctionType::get(i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty},
+					  false));
+		if (!forDetHV) {
+			fnAtomicRMWAttr = M.getOrInsertFunction(
+				"__genmc_rt_atomicrmw_attr",
+				FunctionType::get(
+					i64Ty,
+					{ptrTy, i64Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty},
+					false));
+			fnNoopThreadEnter = M.getOrInsertFunction(
+				"__genmc_rt_noop_thread_enter", FunctionType::get(voidTy, {}, false));
+			fnNoopThreadExit = M.getOrInsertFunction(
+				"__genmc_rt_noop_thread_exit", FunctionType::get(voidTy, {}, false));
+		}
 		fnFence = M.getOrInsertFunction(
 			"__genmc_rt_fence",
 			FunctionType::get(voidTy, {i32Ty, i32Ty}, false));
@@ -964,7 +1116,10 @@ private:
 		std::vector<MemIntrinsic *> memIntrinsics;
 		std::vector<CallInst *> trapCalls;
 		std::vector<CallInst *> memLibCalls;
+		std::vector<CallInst *> noopThreadCalls;
 		std::vector<ReturnInst *> returns;
+		bool fnIsNoopThread =
+			!forDetHV && !noopThreads.empty() && matchesNoopThreads(demangleClean(F.getName()));
 
 		for (auto &I : instructions(F)) {
 			if (auto *LI = dyn_cast<LoadInst>(&I)) {
@@ -999,21 +1154,61 @@ private:
 					auto id = II->getIntrinsicID();
 					if (id == Intrinsic::trap || id == Intrinsic::ubsantrap)
 						trapCalls.push_back(CI);
-				} else if (auto *callee = CI->getCalledFunction()) {
-					auto name = callee->getName();
-					if (name == "memcpy" || name == "memmove" ||
-					    name == "memset") {
-						memLibCalls.push_back(CI);
-					} else if (forDetHV && callee->isDeclaration() &&
-						   (name == "realloc" || name == "bcmp" ||
-						    name == "memcmp" || name == "memchr" ||
-						    name == "memrchr" || name == "strcmp" ||
-						    name == "strncmp")) {
-						memLibCalls.push_back(CI);
+				} else {
+					bool isMemLib = false;
+					if (auto *callee = CI->getCalledFunction()) {
+						auto name = callee->getName();
+						if (name == "memcpy" || name == "memmove" ||
+						    name == "memset") {
+							memLibCalls.push_back(CI);
+							isMemLib = true;
+						} else if (forDetHV && callee->isDeclaration() &&
+							   (name == "realloc" || name == "bcmp" ||
+							    name == "memcmp" || name == "memchr" ||
+							    name == "memrchr" || name == "strcmp" ||
+							    name == "strncmp")) {
+							memLibCalls.push_back(CI);
+							isMemLib = true;
+						}
+					}
+					if (!forDetHV && !isMemLib && !fnIsNoopThread &&
+					    !CI->isInlineAsm() && callInlinedInNoopThread(CI)) {
+						auto *callee = CI->getCalledFunction();
+						if (!callee ||
+						    !callee->getName().starts_with("__genmc_"))
+							noopThreadCalls.push_back(CI);
 					}
 				}
 			} else if (auto *RI = dyn_cast<ReturnInst>(&I)) {
 				returns.push_back(RI);
+			}
+		}
+
+		/* Step C0: Suppress thread creation inside --noop-threads functions/inlined sites. */
+		if (fnIsNoopThread) {
+			for (auto &I : instructions(F)) {
+				if (auto *CI = dyn_cast<CallInst>(&I)) {
+					if (CI->isMustTailCall())
+						CI->setTailCallKind(CallInst::TCK_None);
+				}
+			}
+			IRBuilder<> EntryB(&F.getEntryBlock(),
+					   F.getEntryBlock().getFirstInsertionPt());
+			EntryB.CreateCall(fnNoopThreadEnter);
+			for (ReturnInst *RI : returns) {
+				IRBuilder<> RetB(RI);
+				RetB.CreateCall(fnNoopThreadExit);
+			}
+		} else {
+			for (CallInst *CI : noopThreadCalls) {
+				if (CI->isMustTailCall())
+					CI->setTailCallKind(CallInst::TCK_None);
+				IRBuilder<> PreB(CI);
+				PreB.CreateCall(fnNoopThreadEnter);
+				if (auto *next = CI->getNextNode()) {
+					IRBuilder<> PostB(next);
+					PostB.CreateCall(fnNoopThreadExit);
+				}
 			}
 		}
 
@@ -1195,14 +1390,33 @@ private:
 			Value *ptr = normalizePtr(B, RMW->getPointerOperand());
 			Value *val64 = scalarToI64(B, RMW->getValOperand());
 			uint32_t locId = getLocId(RMW);
+			uint32_t wattr = (!forDetHV && isArcRefcountInst(RMW))
+						 ? static_cast<uint32_t>(WriteAttr::ArcRefcount)
+						 : static_cast<uint32_t>(WriteAttr::None);
 
-			Value *old64 = B.CreateCall(
-				fnAtomicRMW,
-				{ptr, val64, ConstantInt::get(i32Ty, size),
-				 ConstantInt::get(i32Ty, static_cast<int>(RMW->getOperation())),
-				 ConstantInt::get(i32Ty, static_cast<int>(RMW->getOrdering())),
-				 ConstantInt::get(i32Ty, getATypeCode(ty)),
-				 ConstantInt::get(i32Ty, locId)});
+			Value *old64 = nullptr;
+			if (!forDetHV && wattr != 0) {
+				old64 = B.CreateCall(
+					fnAtomicRMWAttr,
+					{ptr, val64, ConstantInt::get(i32Ty, size),
+					 ConstantInt::get(i32Ty,
+							  static_cast<int>(RMW->getOperation())),
+					 ConstantInt::get(i32Ty,
+							  static_cast<int>(RMW->getOrdering())),
+					 ConstantInt::get(i32Ty, getATypeCode(ty)),
+					 ConstantInt::get(i32Ty, locId),
+					 ConstantInt::get(i32Ty, wattr)});
+			} else {
+				old64 = B.CreateCall(
+					fnAtomicRMW,
+					{ptr, val64, ConstantInt::get(i32Ty, size),
+					 ConstantInt::get(i32Ty,
+							  static_cast<int>(RMW->getOperation())),
+					 ConstantInt::get(i32Ty,
+							  static_cast<int>(RMW->getOrdering())),
+					 ConstantInt::get(i32Ty, getATypeCode(ty)),
+					 ConstantInt::get(i32Ty, locId)});
+			}
 			Value *oldVal = i64ToScalar(B, old64, ty);
 			RMW->replaceAllUsesWith(oldVal);
 			RMW->eraseFromParent();
@@ -1558,8 +1772,9 @@ private:
 
 NativeInstrumentMeta instrumentModuleForNative(Module &M,
 					       const std::vector<std::string> &entryFunNames,
-					       bool forDetHV)
+					       bool forDetHV,
+					       const std::vector<std::string> &noopThreads)
 {
-	NativeInstrumenter inst(M, entryFunNames, forDetHV);
+	NativeInstrumenter inst(M, entryFunNames, forDetHV, noopThreads);
 	return inst.run();
 }

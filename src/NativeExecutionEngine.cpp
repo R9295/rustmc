@@ -122,7 +122,23 @@ static uint64_t __genmc_rt_cmpxchg(void *ptr, uint64_t cmpVal, uint64_t newVal, 
 static uint64_t __genmc_rt_atomicrmw(void *ptr, uint64_t val, uint32_t size, int op, int ord,
 				     int atype, uint32_t locId)
 {
-	return gActiveEngine->rtAtomicRMW(ptr, val, size, op, ord, atype, locId);
+	return gActiveEngine->rtAtomicRMW(ptr, val, size, op, ord, atype, locId, 0);
+}
+
+static uint64_t __genmc_rt_atomicrmw_attr(void *ptr, uint64_t val, uint32_t size, int op, int ord,
+					  int atype, uint32_t locId, uint32_t wattr)
+{
+	return gActiveEngine->rtAtomicRMW(ptr, val, size, op, ord, atype, locId, wattr);
+}
+
+static void __genmc_rt_noop_thread_enter()
+{
+	gActiveEngine->rtNoopThreadEnter();
+}
+
+static void __genmc_rt_noop_thread_exit()
+{
+	gActiveEngine->rtNoopThreadExit();
 }
 
 static void __genmc_rt_fence(int ord, uint32_t locId)
@@ -268,6 +284,38 @@ static void __genmc_rt_abort()
 {
 	gActiveEngine->rtAbort();
 }
+
+static void __genmc_rt_unknown_extern()
+{
+	ERROR("ERROR: Tried to execute an unknown external function: <unresolved native extern>\n");
+}
+
+class UnknownExternFallbackGenerator : public orc::DefinitionGenerator {
+public:
+	explicit UnknownExternFallbackGenerator(std::unordered_set<std::string> allowed)
+		: allowedFns(std::move(allowed))
+	{}
+
+	Error tryToGenerate(orc::LookupState & /*LS*/, orc::LookupKind /*K*/, orc::JITDylib &JD,
+			    orc::JITDylibLookupFlags /*JDLookupFlags*/,
+			    const orc::SymbolLookupSet &LookupSet) override
+	{
+		orc::SymbolMap syms;
+		for (const auto &[name, flags] : LookupSet) {
+			if (allowedFns.count((*name).str())) {
+				syms[name] = {
+					orc::ExecutorAddr::fromPtr(&__genmc_rt_unknown_extern),
+					JITSymbolFlags::Exported};
+			}
+		}
+		if (syms.empty())
+			return Error::success();
+		return JD.define(orc::absoluteSymbols(std::move(syms)));
+	}
+
+private:
+	std::unordered_set<std::string> allowedFns;
+};
 
 /* Allocators */
 static void *__genmc_verifier_malloc(uint64_t size)
@@ -444,6 +492,214 @@ static void __genmc_verifier_kill_thread(int32_t cond)
 }
 
 static void __genmc_verifier_annotate_noop(uint64_t) {}
+
+static void __genmc_verifier_sha256_compress(void *statePtr, const void *blocksPtr,
+					     uint64_t numBlocks)
+{
+	static constexpr uint32_t K[64] = {
+		0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+		0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+		0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+		0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+		0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+		0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+		0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+		0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+		0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+		0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+		0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+	};
+	if (numBlocks == 0)
+		return;
+	auto rotr = [](uint32_t x, unsigned n) -> uint32_t { return (x >> n) | (x << (32 - n)); };
+	uint32_t state[8];
+	gActiveEngine->rtLoadBytes(statePtr, state, 32, 0, 0);
+	const auto *base = static_cast<const uint8_t *>(blocksPtr);
+	for (uint64_t b = 0; b < numBlocks; ++b) {
+		uint8_t blk[64];
+		gActiveEngine->rtLoadBytes(const_cast<uint8_t *>(base + b * 64), blk, 64, 0, 0);
+		uint32_t w[64];
+		for (size_t i = 0; i < 16; ++i) {
+			w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+			       ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+		}
+		for (size_t i = 16; i < 64; ++i) {
+			uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+			uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+			w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+		}
+		uint32_t a = state[0], b0 = state[1], c = state[2], d = state[3];
+		uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+		for (size_t i = 0; i < 64; ++i) {
+			uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+			uint32_t ch = (e & f) ^ ((~e) & g);
+			uint32_t temp1 = h + S1 + ch + K[i] + w[i];
+			uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+			uint32_t maj = (a & b0) ^ (a & c) ^ (b0 & c);
+			uint32_t temp2 = S0 + maj;
+			h = g; g = f; f = e; e = d + temp1;
+			d = c; c = b0; b0 = a; a = temp1 + temp2;
+		}
+		state[0] += a; state[1] += b0; state[2] += c; state[3] += d;
+		state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+	}
+	gActiveEngine->rtStoreBytes(statePtr, state, 32, 0, 0);
+}
+
+static void nativeBlake3CompressPre(uint32_t state[16], const uint32_t cv[8],
+				    const uint8_t block[64], uint8_t blockLen, uint64_t counter,
+				    uint8_t flags)
+{
+	static constexpr uint32_t IV[8] = {
+		0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+		0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+	};
+	static constexpr uint8_t MSG_SCHEDULE[7][16] = {
+		{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+		{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+		{3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+		{10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+		{12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+		{9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+		{11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+	};
+	auto rotr = [](uint32_t x, unsigned n) -> uint32_t { return (x >> n) | (x << (32 - n)); };
+	auto g = [&](size_t a, size_t b, size_t c, size_t d, uint32_t mx, uint32_t my) {
+		state[a] = state[a] + state[b] + mx;
+		state[d] = rotr(state[d] ^ state[a], 16);
+		state[c] = state[c] + state[d];
+		state[b] = rotr(state[b] ^ state[c], 12);
+		state[a] = state[a] + state[b] + my;
+		state[d] = rotr(state[d] ^ state[a], 8);
+		state[c] = state[c] + state[d];
+		state[b] = rotr(state[b] ^ state[c], 7);
+	};
+	uint32_t m[16];
+	for (size_t i = 0; i < 16; ++i) {
+		m[i] = (uint32_t)block[i * 4] | ((uint32_t)block[i * 4 + 1] << 8) |
+		       ((uint32_t)block[i * 4 + 2] << 16) | ((uint32_t)block[i * 4 + 3] << 24);
+	}
+	for (size_t i = 0; i < 8; ++i)
+		state[i] = cv[i];
+	state[8] = IV[0]; state[9] = IV[1]; state[10] = IV[2]; state[11] = IV[3];
+	state[12] = (uint32_t)counter;
+	state[13] = (uint32_t)(counter >> 32);
+	state[14] = (uint32_t)blockLen;
+	state[15] = (uint32_t)flags;
+	for (size_t r = 0; r < 7; ++r) {
+		const uint8_t *s = MSG_SCHEDULE[r];
+		g(0, 4, 8, 12, m[s[0]], m[s[1]]);
+		g(1, 5, 9, 13, m[s[2]], m[s[3]]);
+		g(2, 6, 10, 14, m[s[4]], m[s[5]]);
+		g(3, 7, 11, 15, m[s[6]], m[s[7]]);
+		g(0, 5, 10, 15, m[s[8]], m[s[9]]);
+		g(1, 6, 11, 12, m[s[10]], m[s[11]]);
+		g(2, 7, 8, 13, m[s[12]], m[s[13]]);
+		g(3, 4, 9, 14, m[s[14]], m[s[15]]);
+	}
+}
+
+static void __genmc_verifier_blake3_compress_in_place(void *cvPtr, const void *blockPtr,
+						      uint8_t blockLen, uint64_t counter,
+						      uint8_t flags)
+{
+	uint32_t cv[8];
+	uint8_t blk[64];
+	gActiveEngine->rtLoadBytes(cvPtr, cv, 32, 0, 0);
+	gActiveEngine->rtLoadBytes(const_cast<void *>(blockPtr), blk, 64, 0, 0);
+	uint32_t state[16];
+	nativeBlake3CompressPre(state, cv, blk, blockLen, counter, flags);
+	for (size_t i = 0; i < 8; ++i)
+		cv[i] = state[i] ^ state[i + 8];
+	gActiveEngine->rtStoreBytes(cvPtr, cv, 32, 0, 0);
+}
+
+static void __genmc_verifier_blake3_compress_xof(void *outPtr, const void *cvPtr,
+						 const void *blockPtr, uint8_t blockLen,
+						 uint64_t counter, uint8_t flags)
+{
+	uint32_t cv[8];
+	uint8_t blk[64];
+	gActiveEngine->rtLoadBytes(const_cast<void *>(cvPtr), cv, 32, 0, 0);
+	gActiveEngine->rtLoadBytes(const_cast<void *>(blockPtr), blk, 64, 0, 0);
+	uint32_t state[16];
+	nativeBlake3CompressPre(state, cv, blk, blockLen, counter, flags);
+	for (size_t i = 0; i < 8; ++i) {
+		state[i] ^= state[i + 8];
+		state[i + 8] ^= cv[i];
+	}
+	uint8_t out[64];
+	for (size_t i = 0; i < 16; ++i) {
+		out[i * 4] = (uint8_t)(state[i] & 0xFFu);
+		out[i * 4 + 1] = (uint8_t)((state[i] >> 8) & 0xFFu);
+		out[i * 4 + 2] = (uint8_t)((state[i] >> 16) & 0xFFu);
+		out[i * 4 + 3] = (uint8_t)((state[i] >> 24) & 0xFFu);
+	}
+	gActiveEngine->rtStoreBytes(outPtr, out, 64, 0, 0);
+}
+
+static const uint8_t (*getNativeGf256MulTable())[256]
+{
+	static uint8_t table[256][256];
+	static bool init = false;
+	if (!init) {
+		uint8_t logTable[256] = {};
+		uint8_t expTable[510] = {};
+		unsigned b = 1;
+		for (unsigned log = 0; log < 255; ++log) {
+			logTable[b] = (uint8_t)log;
+			b <<= 1;
+			if (b >= 256)
+				b = (b - 256) ^ 29u;
+		}
+		for (unsigned i = 1; i < 256; ++i) {
+			unsigned l = logTable[i];
+			expTable[l] = (uint8_t)i;
+			expTable[l + 255] = (uint8_t)i;
+		}
+		for (unsigned a = 0; a < 256; ++a)
+			for (unsigned c = 0; c < 256; ++c)
+				table[a][c] = (a == 0 || c == 0)
+						      ? 0
+						      : expTable[(unsigned)logTable[a] +
+								 (unsigned)logTable[c]];
+		init = true;
+	}
+	return table;
+}
+
+static void __genmc_verifier_gf256_mul_slice(uint8_t coeff, const void *inPtr, uint64_t inLen,
+					     void *outPtr, uint64_t outLen)
+{
+	BUG_ON(inLen != outLen);
+	if (inLen == 0)
+		return;
+	std::vector<uint8_t> outBuf(inLen, 0);
+	if (coeff != 0) {
+		std::vector<uint8_t> inBuf(inLen);
+		gActiveEngine->rtLoadBytes(const_cast<void *>(inPtr), inBuf.data(), inLen, 0, 0);
+		const uint8_t *row = getNativeGf256MulTable()[coeff];
+		for (uint64_t i = 0; i < inLen; ++i)
+			outBuf[i] = row[inBuf[i]];
+	}
+	gActiveEngine->rtStoreBytes(outPtr, outBuf.data(), inLen, 0, 0);
+}
+
+static void __genmc_verifier_gf256_mul_slice_xor(uint8_t coeff, const void *inPtr, uint64_t inLen,
+						 void *outPtr, uint64_t outLen)
+{
+	BUG_ON(inLen != outLen);
+	if (inLen == 0 || coeff == 0)
+		return;
+	std::vector<uint8_t> inBuf(inLen);
+	std::vector<uint8_t> outBuf(inLen);
+	gActiveEngine->rtLoadBytes(const_cast<void *>(inPtr), inBuf.data(), inLen, 0, 0);
+	gActiveEngine->rtLoadBytes(outPtr, outBuf.data(), inLen, 0, 0);
+	const uint8_t *row = getNativeGf256MulTable()[coeff];
+	for (uint64_t i = 0; i < inLen; ++i)
+		outBuf[i] ^= row[inBuf[i]];
+	gActiveEngine->rtStoreBytes(outPtr, outBuf.data(), inLen, 0, 0);
+}
 
 static void *__genmc_verifier_hazptr_alloc()
 {
@@ -629,6 +885,7 @@ static void registerRuntimeSymbolsIntoJIT(orc::LLJIT &jit, Module &M)
 	regAlways("__genmc_rt_store_bytes", reinterpret_cast<void *>(&__genmc_rt_store_bytes));
 	regAlways("__genmc_rt_cmpxchg", reinterpret_cast<void *>(&__genmc_rt_cmpxchg));
 	regAlways("__genmc_rt_atomicrmw", reinterpret_cast<void *>(&__genmc_rt_atomicrmw));
+	regAlways("__genmc_rt_atomicrmw_attr", reinterpret_cast<void *>(&__genmc_rt_atomicrmw_attr));
 	regAlways("__genmc_rt_fence", reinterpret_cast<void *>(&__genmc_rt_fence));
 	regAlways("__genmc_rt_memcpy", reinterpret_cast<void *>(&__genmc_rt_memcpy));
 	regAlways("__genmc_rt_memmove", reinterpret_cast<void *>(&__genmc_rt_memmove));
@@ -639,6 +896,10 @@ static void registerRuntimeSymbolsIntoJIT(orc::LLJIT &jit, Module &M)
 	regAlways("__genmc_rt_tls_addr", reinterpret_cast<void *>(&__genmc_rt_tls_addr));
 	regAlways("__genmc_rt_rust_panic", reinterpret_cast<void *>(&__genmc_rt_rust_panic));
 	regAlways("__genmc_rt_abort", reinterpret_cast<void *>(&__genmc_rt_abort));
+	regAlways("__genmc_rt_noop_thread_enter",
+		  reinterpret_cast<void *>(&__genmc_rt_noop_thread_enter));
+	regAlways("__genmc_rt_noop_thread_exit",
+		  reinterpret_cast<void *>(&__genmc_rt_noop_thread_exit));
 
 	/* Allocators */
 	regIfDecl("__VERIFIER_malloc", reinterpret_cast<void *>(&__genmc_verifier_malloc));
@@ -732,6 +993,18 @@ static void registerRuntimeSymbolsIntoJIT(orc::LLJIT &jit, Module &M)
 	regIfDecl("__VERIFIER_hazptr_retire",
 		  reinterpret_cast<void *>(&__genmc_verifier_hazptr_retire));
 
+	/* Exact pure-compute crypto & GF(2^8) intrinsics */
+	regIfDecl("__VERIFIER_sha256_compress",
+		  reinterpret_cast<void *>(&__genmc_verifier_sha256_compress));
+	regIfDecl("__VERIFIER_blake3_compress_in_place",
+		  reinterpret_cast<void *>(&__genmc_verifier_blake3_compress_in_place));
+	regIfDecl("__VERIFIER_blake3_compress_xof",
+		  reinterpret_cast<void *>(&__genmc_verifier_blake3_compress_xof));
+	regIfDecl("__VERIFIER_gf256_mul_slice",
+		  reinterpret_cast<void *>(&__genmc_verifier_gf256_mul_slice));
+	regIfDecl("__VERIFIER_gf256_mul_slice_xor",
+		  reinterpret_cast<void *>(&__genmc_verifier_gf256_mul_slice_xor));
+
 	if (auto err = jit.getMainJITDylib().define(orc::absoluteSymbols(std::move(syms)))) {
 		ERROR("Failed to define native runtime symbols in ORC JIT: " +
 		      toString(std::move(err)) + "\n");
@@ -741,7 +1014,8 @@ static void registerRuntimeSymbolsIntoJIT(orc::LLJIT &jit, Module &M)
 std::shared_ptr<NativeCompiledModule>
 NativeCompiledModule::compile(std::unique_ptr<Module> jitMod,
 			      std::unique_ptr<LLVMContext> jitCtx,
-			      const std::vector<std::string> &entryFuns)
+			      const std::vector<std::string> &entryFuns,
+			      const std::vector<std::string> &noopThreads)
 {
 	ensureNativeTargetInitialized();
 	auto out = std::make_shared<NativeCompiledModule>();
@@ -772,7 +1046,7 @@ NativeCompiledModule::compile(std::unique_ptr<Module> jitMod,
 	runPerTestDCE(*jitMod, entryFuns);
 	logT("after runPerTestDCE", jitMod.get());
 
-	out->meta = instrumentModuleForNative(*jitMod, entryFuns);
+	out->meta = instrumentModuleForNative(*jitMod, entryFuns, /*forDetHV=*/false, noopThreads);
 	llvm::StripDebugInfo(*jitMod);
 	logT("after instrumentModuleForNative+StripDebugInfo", jitMod.get());
 
@@ -792,6 +1066,12 @@ NativeCompiledModule::compile(std::unique_ptr<Module> jitMod,
 
 	registerRuntimeSymbolsIntoJIT(*out->jit, *jitMod);
 
+	std::unordered_set<std::string> externDeclFns;
+	for (const auto &F : *jitMod) {
+		if (F.isDeclaration() && !F.isIntrinsic())
+			externDeclFns.insert(F.getName().str());
+	}
+
 	auto hostGen = orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
 		out->jit->getDataLayout().getGlobalPrefix());
 	if (!hostGen) {
@@ -799,6 +1079,8 @@ NativeCompiledModule::compile(std::unique_ptr<Module> jitMod,
 		      toString(hostGen.takeError()) + "\n");
 	}
 	out->jit->getMainJITDylib().addGenerator(std::move(*hostGen));
+	out->jit->getMainJITDylib().addGenerator(
+		std::make_unique<UnknownExternFallbackGenerator>(std::move(externDeclFns)));
 
 	orc::ThreadSafeModule tsm(std::move(jitMod), std::move(jitCtx));
 	if (auto err = out->jit->addIRModule(std::move(tsm))) {
@@ -891,7 +1173,8 @@ NativeExecutionEngine::NativeExecutionEngine(std::unique_ptr<Module> M,
 		auto jitCtx = std::make_unique<LLVMContext>();
 		auto jitMod = LLVMModule::cloneModule(M, jitCtx);
 		compiled = NativeCompiledModule::compile(std::move(jitMod), std::move(jitCtx),
-							 {userConf->programEntryFun});
+							 {userConf->programEntryFun},
+							 userConf->noopThreads);
 	}
 
 	entryWrapperFn = compiled->entryWrappers.at(userConf->programEntryFun);
@@ -1091,6 +1374,7 @@ void NativeExecutionEngine::resetThread(unsigned int id)
 	thr.blocked = false;
 	thr.atLoad = false;
 	thr.globalInstructions = 0;
+	thr.noopThreadDepth = 0;
 	thr.allocaStack.clear();
 	thr.rng.seed(NativeThread::seed);
 	resetThreadTls(static_cast<int>(id));
@@ -1587,10 +1871,12 @@ uint64_t NativeExecutionEngine::rtCmpXchg(void *ptr, uint64_t cmpVal, uint64_t n
 }
 
 uint64_t NativeExecutionEngine::rtAtomicRMW(void *ptr, uint64_t val, uint32_t size, int opInt,
-					    int ordInt, int atypeInt, uint32_t locId)
+					    int ordInt, int atypeInt, uint32_t locId,
+					    uint32_t wattrInt)
 {
 	uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
 	auto op = static_cast<AtomicRMWInst::BinOp>(opInt);
+	auto wattr = static_cast<WriteAttr>(wattrInt);
 	val = maskToSize(val, size);
 
 	if (isTlsPtr(p) || isFiberStackPtr(p)) {
@@ -1617,7 +1903,7 @@ uint64_t NativeExecutionEngine::rtAtomicRMW(void *ptr, uint64_t val, uint32_t si
 		threads[curTid].atLoad = false;
 		incPos(locId);
 		auto ret = driver->handleLoad(FaiReadLabel::create(
-			currPos(), ord, saddr, ASize(size), atype, op, SVal(val)));
+			currPos(), ord, saddr, ASize(size), atype, op, SVal(val), wattr));
 		if (!ret.has_value()) {
 			decPos();
 			maybeYield(false);
@@ -1631,7 +1917,7 @@ uint64_t NativeExecutionEngine::rtAtomicRMW(void *ptr, uint64_t val, uint32_t si
 			incPos(locId);
 			driver->handleStore(FaiWriteLabel::create(currPos(), ord, saddr,
 								  ASize(size), atype,
-								  SVal(updated)));
+								  SVal(updated), wattr));
 			if (!driver->isHalting() && !driver->isMoot()) {
 				if (isMutableStatic)
 					markStaticDirty(staticIdx);
@@ -1642,6 +1928,17 @@ uint64_t NativeExecutionEngine::rtAtomicRMW(void *ptr, uint64_t val, uint32_t si
 		maybeYield(false);
 		return old;
 	}
+}
+
+void NativeExecutionEngine::rtNoopThreadEnter()
+{
+	++threads[curTid].noopThreadDepth;
+}
+
+void NativeExecutionEngine::rtNoopThreadExit()
+{
+	if (threads[curTid].noopThreadDepth > 0)
+		--threads[curTid].noopThreadDepth;
 }
 
 void NativeExecutionEngine::rtFence(int ordInt, uint32_t locId)
@@ -1903,6 +2200,9 @@ static constexpr int32_t NATIVE_NOOP_THREAD_TID = 0x7FFF0000;
 int32_t NativeExecutionEngine::rtThreadCreate(void * /*attr*/, void *startFn, void *arg,
 					      int32_t symm)
 {
+	if (threads[curTid].noopThreadDepth > 0)
+		return NATIVE_NOOP_THREAD_TID;
+
 	if (!startFn) {
 		driver->reportError({currPos(), VerificationError::VE_InvalidCreate,
 				     "Invalid argument in pthread_create(): NULL pointer"});

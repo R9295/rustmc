@@ -2388,7 +2388,7 @@ std::optional<SVal> GenMCDriver::handleLoad(std::unique_ptr<ReadLabel> rLab)
 		if (auto *fLab = llvm::dyn_cast<FaiReadLabel>(lab);
 		    fLab && fLab->hasAttr(WriteAttr::ArcRefcount)) {
 			uint64_t minFaiVal = 0;
-			auto curNewVal = EE->executeAtomicRMWOperation(
+			auto curNewVal = EE->computeAtomicRMWOperation(
 				retVal, fLab->getOpVal(), fLab->getSize(), fLab->getOp());
 			bool isAdd = (fLab->getOp() == llvm::AtomicRMWInst::Add);
 			uint64_t thresh = isAdd ? 1 : 2;
@@ -2410,7 +2410,7 @@ std::optional<SVal> GenMCDriver::handleLoad(std::unique_ptr<ReadLabel> rLab)
 				bool isAdd = (arcFaiLab->getOp() == llvm::AtomicRMWInst::Add);
 				uint64_t thresh = isAdd ? 1 : 2;
 				auto altVal = altW->getVal();
-				auto altNewVal = EE->executeAtomicRMWOperation(
+				auto altNewVal = EE->computeAtomicRMWOperation(
 					altVal, arcFaiLab->getOpVal(), arcFaiLab->getSize(),
 					arcFaiLab->getOp());
 				if (altVal.get() >= thresh && altNewVal.get() >= 1)
@@ -3605,7 +3605,7 @@ bool GenMCDriver::calcRevisits(const WriteLabel *sLab)
 				bool isSub = (fLab->getOp() == llvm::AtomicRMWInst::Sub);
 				uint64_t thresh = isSub ? 1 : 2;
 				auto curOldVal = getReadValue(fLab);
-				auto curNewVal = getEE()->executeAtomicRMWOperation(
+				auto curNewVal = getEE()->computeAtomicRMWOperation(
 					curOldVal, fLab->getOpVal(), fLab->getSize(),
 					fLab->getOp());
 				if (curOldVal.get() >= 2 && curNewVal.get() >= 1 &&

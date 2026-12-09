@@ -353,8 +353,9 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace, bool skipCryptoOverr
 	size_t loweredStd = 0;
 	size_t loweredSha = 0;
 
-	/* 0. Lower sha2::sha256::compress256 and blake3::portable::compress_{in_place,xof}
-	 * to exact native crypto intrinsics (interpreter only; native mode runs them natively) */
+	/* 0. Lower sha2::sha256::compress256, blake3::portable::compress_{in_place,xof},
+	 * and reed_solomon_erasure::galois_8::mul_slice* to exact native crypto intrinsics
+	 * in interpreter and --native modes (skipped in --dethv where guest runs native). */
 	if (!skipCryptoOverrides) {
 		auto *i64Ty = llvm::Type::getInt64Ty(ctx);
 		auto *voidTy = llvm::Type::getVoidTy(ctx);
@@ -402,7 +403,8 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace, bool skipCryptoOverr
 					      F.getArg(4)});
 				B.CreateRetVoid();
 				++loweredSha;
-			} else if (dem == "blake3::portable::compress_xof" &&
+			} else if ((dem == "blake3::portable::compress_xof" ||
+				    dem == "<blake3::platform::Platform>::compress_xof") &&
 				   F.arg_size() == 6 &&
 				   F.getArg(0)->getType()->isPointerTy() &&
 				   F.getArg(1)->getType()->isPointerTy() &&
@@ -419,16 +421,19 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace, bool skipCryptoOverr
 				B.CreateRetVoid();
 				++loweredSha;
 			} else if ((dem == "reed_solomon_erasure::galois_8::mul_slice" ||
-				    dem == "reed_solomon_erasure::galois_8::mul_slice_xor") &&
+				    dem == "reed_solomon_erasure::galois_8::mul_slice_xor" ||
+				    dem == "<reed_solomon_erasure::galois_8::Field as reed_solomon_erasure::field::Field>::mul_slice" ||
+				    dem == "<reed_solomon_erasure::galois_8::Field as reed_solomon_erasure::field::Field>::mul_slice_add") &&
 				   F.arg_size() == 5 &&
 				   F.getArg(0)->getType()->isIntegerTy(8) &&
 				   F.getArg(1)->getType()->isPointerTy() &&
 				   F.getArg(2)->getType()->isIntegerTy(64) &&
 				   F.getArg(3)->getType()->isPointerTy() &&
 				   F.getArg(4)->getType()->isIntegerTy(64)) {
-				auto fn = (dem == "reed_solomon_erasure::galois_8::mul_slice")
-						  ? gf256MulFn
-						  : gf256MulXorFn;
+				bool isPlain =
+					(dem == "reed_solomon_erasure::galois_8::mul_slice" ||
+					 dem == "<reed_solomon_erasure::galois_8::Field as reed_solomon_erasure::field::Field>::mul_slice");
+				auto fn = isPlain ? gf256MulFn : gf256MulXorFn;
 				F.deleteBody();
 				auto *BB = llvm::BasicBlock::Create(ctx, "entry", &F);
 				llvm::IRBuilder<> B(BB);
@@ -486,6 +491,132 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace, bool skipCryptoOverr
 				B.CreateRet(ok);
 				++loweredPl;
 			}
+		}
+
+		/* Also lower -O3-inlined parking_lot RawMutex/RawFairMutex fast+slow patterns:
+		 *   %cx = cmpxchg [weak] ptr %lock, i8 0->1 (or 1->0)
+		 *   %ok = extractvalue %cx, 1
+		 *   br i1 %ok, label %contBB, label %slowBB
+		 *   slowBB: call void @RawMutex::{lock_slow,unlock_slow,unlock_fair_slow}(%lock)
+		 *           br label %contBB */
+		std::vector<std::pair<llvm::CallInst *, bool>> inlinedPlSlowCalls;
+		for (auto &F : mod) {
+			if (F.isDeclaration() || F.arg_size() != 1 ||
+			    !F.getArg(0)->getType()->isPointerTy() || !F.getReturnType()->isVoidTy())
+				continue;
+			auto dem = stripLtoCloneSuffix(llvm::demangle(F.getName().str()));
+			bool isSlowLock =
+				dem == "<parking_lot::raw_mutex::RawMutex>::lock_slow" ||
+				dem == "<parking_lot::raw_fair_mutex::RawFairMutex>::lock_slow";
+			bool isSlowUnlock =
+				dem == "<parking_lot::raw_mutex::RawMutex>::unlock_slow" ||
+				dem == "<parking_lot::raw_mutex::RawMutex>::unlock_fair_slow" ||
+				dem == "<parking_lot::raw_fair_mutex::RawFairMutex>::unlock_slow" ||
+				dem == "<parking_lot::raw_fair_mutex::RawFairMutex>::unlock_fair_slow";
+			if (!isSlowLock && !isSlowUnlock)
+				continue;
+			for (auto *U : F.users()) {
+				if (auto *CI = llvm::dyn_cast<llvm::CallInst>(U)) {
+					if (CI->getCalledFunction() == &F && CI->arg_size() == 1)
+						inlinedPlSlowCalls.emplace_back(CI, isSlowLock);
+				}
+			}
+		}
+
+		for (auto &[CI, isLock] : inlinedPlSlowCalls) {
+			auto *slowBB = CI->getParent();
+			auto *slowBr = llvm::dyn_cast<llvm::BranchInst>(slowBB->getTerminator());
+			if (!slowBr || !slowBr->isUnconditional())
+				continue;
+			auto *contBB = slowBr->getSuccessor(0);
+			/* Ensure slowBB contains only PHIs, CI, non-side-effect intrinsics, and slowBr. */
+			bool slowClean = true;
+			for (auto &I : *slowBB) {
+				if (&I == CI || &I == slowBr || llvm::isa<llvm::PHINode>(&I))
+					continue;
+				if (auto *II = llvm::dyn_cast<llvm::IntrinsicInst>(&I)) {
+					auto id = II->getIntrinsicID();
+					if (id == llvm::Intrinsic::lifetime_start ||
+					    id == llvm::Intrinsic::lifetime_end ||
+					    id == llvm::Intrinsic::experimental_noalias_scope_decl)
+						continue;
+				}
+				slowClean = false;
+				break;
+			}
+			if (!slowClean)
+				continue;
+
+			llvm::SmallVector<llvm::BasicBlock *, 4> preds(llvm::predecessors(slowBB));
+			if (preds.empty())
+				continue;
+
+			struct PredMatch {
+				llvm::BasicBlock *predBB;
+				llvm::AtomicCmpXchgInst *cx;
+				llvm::ExtractValueInst *ok;
+				llvm::Value *lockPtr;
+			};
+			llvm::SmallVector<PredMatch, 4> matches;
+			bool allMatch = true;
+			for (auto *predBB : preds) {
+				auto *pbr = llvm::dyn_cast<llvm::BranchInst>(predBB->getTerminator());
+				if (!pbr || !pbr->isConditional() || pbr->getSuccessor(0) != contBB ||
+				    pbr->getSuccessor(1) != slowBB) {
+					allMatch = false;
+					break;
+				}
+				auto *ok = llvm::dyn_cast<llvm::ExtractValueInst>(pbr->getCondition());
+				if (!ok || ok->getNumIndices() != 1 || ok->getIndices()[0] != 1) {
+					allMatch = false;
+					break;
+				}
+				auto *cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(
+					ok->getAggregateOperand());
+				if (!cx || !cx->hasOneUse() || cx->getParent() != predBB) {
+					allMatch = false;
+					break;
+				}
+				auto *cmpC = llvm::dyn_cast<llvm::ConstantInt>(cx->getCompareOperand());
+				auto *newC = llvm::dyn_cast<llvm::ConstantInt>(cx->getNewValOperand());
+				if (!cmpC || !newC || !cmpC->getType()->isIntegerTy(8)) {
+					allMatch = false;
+					break;
+				}
+				uint64_t expCmp = isLock ? 0 : 1;
+				uint64_t expNew = isLock ? 1 : 0;
+				if (cmpC->getZExtValue() != expCmp || newC->getZExtValue() != expNew) {
+					allMatch = false;
+					break;
+				}
+				llvm::Value *lockArg = CI->getArgOperand(0);
+				if (auto *phi = llvm::dyn_cast<llvm::PHINode>(lockArg);
+				    phi && phi->getParent() == slowBB)
+					lockArg = phi->getIncomingValueForBlock(predBB);
+				if (cx->getPointerOperand() != lockArg) {
+					allMatch = false;
+					break;
+				}
+				matches.push_back({predBB, cx, ok, lockArg});
+			}
+			if (!allMatch)
+				continue;
+
+			for (auto &m : matches) {
+				llvm::IRBuilder<> B(m.cx);
+				B.CreateCall(isLock ? plLockFn : plUnlockFn, {m.lockPtr});
+				auto *oldBr = m.predBB->getTerminator();
+				llvm::BranchInst::Create(contBB, oldBr->getIterator());
+				oldBr->eraseFromParent();
+				if (m.ok->use_empty())
+					m.ok->eraseFromParent();
+				if (m.cx->use_empty())
+					m.cx->eraseFromParent();
+				++loweredPl;
+			}
+			contBB->removePredecessor(slowBB);
+			slowBB->dropAllReferences();
+			slowBB->eraseFromParent();
 		}
 	}
 
@@ -883,7 +1014,7 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 	}
 	logPhase("after GlobalDCE");
 
-	if (lowerRustMutexes(mod, traceTransform, conf->native || conf->dethv)) {
+	if (lowerRustMutexes(mod, traceTransform, /*skipCryptoOverrides=*/conf->dethv)) {
 		llvm::ModulePassManager postMutexDce;
 		postMutexDce.addPass(llvm::GlobalDCEPass());
 		postMutexDce.run(mod, mam);

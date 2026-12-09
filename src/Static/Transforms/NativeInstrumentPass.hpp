@@ -52,15 +52,18 @@ struct NativeInstrumentMeta {
  * When forDetHV is true, renames any defined user `main` to `__genmc_user_main`,
  * redirects external libc memory/realloc calls to `__genmc_rt_*`, and emits
  * `@__genmc_entry_table` / `@__genmc_entry_count` / `@__genmc_tls_block_size`. */
-NativeInstrumentMeta instrumentModuleForNative(llvm::Module &M,
-					       const std::vector<std::string> &entryFunNames,
-					       bool forDetHV = false);
+NativeInstrumentMeta
+instrumentModuleForNative(llvm::Module &M, const std::vector<std::string> &entryFunNames,
+			  bool forDetHV = false,
+			  const std::vector<std::string> &noopThreads = {});
 
-inline NativeInstrumentMeta instrumentModuleForNative(llvm::Module &M,
-						      const std::string &entryFunName,
-						      bool forDetHV = false)
+inline NativeInstrumentMeta
+instrumentModuleForNative(llvm::Module &M, const std::string &entryFunName,
+			  bool forDetHV = false,
+			  const std::vector<std::string> &noopThreads = {})
 {
-	return instrumentModuleForNative(M, std::vector<std::string>{entryFunName}, forDetHV);
+	return instrumentModuleForNative(M, std::vector<std::string>{entryFunName}, forDetHV,
+					 noopThreads);
 }
 
 #endif /* __NATIVE_INSTRUMENT_PASS_HPP__ */
