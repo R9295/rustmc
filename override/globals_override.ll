@@ -34,7 +34,14 @@ entry:
 loop:
   %i = phi i64 [ 0, %entry ], [ %next, %loop ]
   %ptr = getelementptr i8, ptr %buf, i64 %i
-  store i8 0, ptr %ptr, align 1
+  ; Deterministic non-zero high-entropy bytes so ahash::RandomState gets a non-zero
+  ; seed (with all-zero getrandom, ahash::AHasher::finish multiplies by pad=0,
+  ; colliding every AHashMap/AHashSet/DashMap key to hash 0!).
+  %t1 = mul i64 %i, 109
+  %t2 = add i64 %t1, 73
+  %t3 = xor i64 %t2, 164
+  %byte = trunc i64 %t3 to i8
+  store i8 %byte, ptr %ptr, align 1
   %next = add i64 %i, 1
   %cond = icmp ult i64 %next, %buflen
   br i1 %cond, label %loop, label %done

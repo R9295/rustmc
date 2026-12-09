@@ -252,6 +252,34 @@ std::pair<EventLabel::EventLabelKind, EventLabel::EventLabelKind> getCasKinds(At
 	return std::make_pair(Kind::EL_ConfirmingCasRead, Kind::EL_ConfirmingCasWrite);
 }
 
+static bool isArcRefcountFunction(const llvm::Function *F)
+{
+	if (!F)
+		return false;
+	static llvm::DenseMap<const llvm::Function *, bool> cache;
+	auto it = cache.find(F);
+	if (it != cache.end())
+		return it->second;
+	std::string raw = F->getName().str();
+	auto dot = raw.rfind('.');
+	if (dot != std::string::npos && dot + 1 < raw.size() &&
+	    std::all_of(raw.begin() + dot + 1, raw.end(),
+			[](unsigned char c) { return std::isdigit(c); }))
+		raw.resize(dot);
+	auto dem = llvm::demangle(raw);
+	bool isArc = dem.starts_with("<alloc::rcs::arc::Arc<") ||
+		     dem.starts_with("<alloc::sync::Arc<");
+	bool ok = isArc && (dem.ends_with(" as core::ops::drop::Drop>::drop") ||
+			    dem.ends_with(" as core::clone::Clone>::clone") ||
+			    dem.ends_with(">::increment_strong_count") ||
+			    dem.ends_with(">::increment_strong_count_in") ||
+			    dem.ends_with(">::decrement_strong_count") ||
+			    dem.ends_with(">::decrement_strong_count_in") ||
+			    dem.ends_with(" as arc_swap::ref_cnt::RefCnt>::inc"));
+	cache[F] = ok;
+	return ok;
+}
+
 std::pair<EventLabel::EventLabelKind, EventLabel::EventLabelKind> getFaiKinds(AtomicRMWInst &I)
 {
 	using Kind = EventLabel::EventLabelKind;
@@ -2065,13 +2093,18 @@ void Interpreter::visitAtomicRMWInst(AtomicRMWInst &I)
 				  getDataDeps(thr.id, I.getValOperand()), getCtrlDeps(thr.id),
 				  getAddrPoDeps(thr.id), nullptr);
 
+	auto wattr = getWriteAttr(I);
+	if ((I.getOperation() == AtomicRMWInst::Add || I.getOperation() == AtomicRMWInst::Sub) &&
+	    val == SVal(1) && isArcRefcountFunction(I.getFunction()))
+		wattr |= WriteAttr::ArcRefcount;
+
 #define IMPLEMENT_FAI_VISIT(nameR, nameW)                                                          \
 	case switchPair(EventLabel::EventLabelKind::EL_##nameR,                                    \
 			EventLabel::EventLabelKind::EL_##nameW): {                                 \
 		ret = CALL_DRIVER_RESET_IF_NONE(                                                   \
 			handleLoad, nameR##Label::create(currPos(), I.getOrdering(), ptr, size,    \
 							 atyp, I.getOperation(), val,              \
-							 getWriteAttr(I), GET_DEPS(deps)));        \
+							 wattr, GET_DEPS(deps)));                  \
 		if (!ret.has_value())                                                              \
 			return;                                                                    \
 		updateDataDeps(getCurThr().id, &I, currPos());                                     \
@@ -2080,7 +2113,7 @@ void Interpreter::visitAtomicRMWInst(AtomicRMWInst &I)
 		if (!getCurThr().isBlocked()) {                                                    \
 			CALL_DRIVER(handleStore,                                                   \
 				    nameW##Label::create(currPos(), I.getOrdering(), ptr, size,    \
-							 atyp, newVal, getWriteAttr(I),            \
+							 atyp, newVal, wattr,                      \
 							 GET_DEPS(deps)));                         \
 		}                                                                                  \
 		break;                                                                             \
@@ -3244,10 +3277,30 @@ GenericValue Interpreter::getOperandValue(Value *V, ExecutionContext &SF)
 	if (ConstantExpr *CE = dyn_cast<ConstantExpr>(V)) {
 		return getConstantExprValue(CE, SF);
 	} else if (Constant *CPV = dyn_cast<Constant>(V)) {
-		//errs() << "EXECUTION.CPP_CASE";
-		//errs() << "Attempting get constant value for: ";
-		//CPV->dump();
-		//errs() << "In function: " << SF.CurFunction->getName() << "\n";
+		Type *Ty = CPV->getType();
+		if (auto *STy = dyn_cast<StructType>(Ty)) {
+			GenericValue Dest;
+			unsigned Num = STy->getNumElements();
+			Dest.AggregateVal.resize(Num);
+			for (unsigned i = 0; i < Num; ++i) {
+				Constant *Elem = CPV->getAggregateElement(i);
+				if (!Elem)
+					Elem = Constant::getNullValue(STy->getElementType(i));
+				Dest.AggregateVal[i] = getOperandValue(Elem, SF);
+			}
+			return Dest;
+		} else if (auto *ATy = dyn_cast<ArrayType>(Ty)) {
+			GenericValue Dest;
+			unsigned Num = ATy->getNumElements();
+			Dest.AggregateVal.resize(Num);
+			for (unsigned i = 0; i < Num; ++i) {
+				Constant *Elem = CPV->getAggregateElement(i);
+				if (!Elem)
+					Elem = Constant::getNullValue(ATy->getElementType());
+				Dest.AggregateVal[i] = getOperandValue(Elem, SF);
+			}
+			return Dest;
+		}
 		return getConstantValue(CPV);
 	} else if (GlobalValue *GV = dyn_cast<GlobalValue>(V)) {
 		return PTOGV(getPointerToGlobal(GV));
@@ -6009,6 +6062,7 @@ void Interpreter::replayExecutionBefore(const VectorClock &before)
 void Interpreter::run()
 {
 	static const bool traceProg = std::getenv("RUSTMC_TRACE_PROGRESS") != nullptr;
+	static const bool traceStack = std::getenv("RUSTMC_TRACE_STACK") != nullptr;
 	uint64_t stepCount = 0;
 	while (driver->scheduleNext()) {
 		if (driver->tryOptimizeScheduling(currPos()))
@@ -6019,6 +6073,15 @@ void Interpreter::run()
 			errs() << "[step " << stepCount << " thr=" << getCurThr().id
 			       << " pos=" << currPos() << "] "
 			       << llvm::demangle(SF.CurFunction->getName().str()) << "\n";
+			if (traceStack && (stepCount % 1000000 == 0)) {
+				const auto &st = ECStack();
+				size_t start = st.size() > 12 ? st.size() - 12 : 0;
+				for (size_t i = st.size(); i-- > start;) {
+					if (st[i].CurFunction)
+						errs() << "    #" << (st.size() - 1 - i) << " "
+						       << llvm::demangle(st[i].CurFunction->getName().str()) << "\n";
+				}
+			}
 			errs().flush();
 		}
 		visit(I);

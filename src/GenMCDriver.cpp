@@ -974,7 +974,10 @@ void GenMCDriver::explore()
 			auto pos = item->getPos();
 			validExecution = restrictAndRevisit(stamp, item) && isRevisitValid(*item);
 			if (validExecution && std::getenv("RUSTMC_TRACE_EVERY_N")) {
-				llvm::errs() << "[revisit] stamp=" << stamp << " pos=" << pos << "\n";
+				llvm::errs() << "[revisit] stamp=" << stamp << " pos=" << pos;
+				if (auto *lab = getGraph().getEventLabel(pos))
+					llvm::errs() << " lab=" << *lab;
+				llvm::errs() << "\n";
 				llvm::errs().flush();
 			}
 		}
@@ -2251,6 +2254,40 @@ std::vector<ReadRevisitMIXER::RfsT> GenMCDriver::enumerateRfOptions(std::vector<
 	return options;
 }
 
+static bool isPureArcStrongCounter(const ExecutionGraph &g, const AAccess &access,
+				   uint64_t &minFaiVal)
+{
+	minFaiVal = UINT64_MAX;
+	auto *initLab = g.getInitLabel();
+	for (auto it = initLab->rf_begin(access), end = initLab->rf_end(access); it != end; ++it) {
+		if (!llvm::isa<FaiReadLabel>(&*it) ||
+		    !llvm::cast<FaiReadLabel>(&*it)->hasAttr(WriteAttr::ArcRefcount))
+			return false;
+	}
+	bool sawArcFai = false;
+	for (auto it = g.co_begin(access), end = g.co_end(access); it != end; ++it) {
+		const auto &wLab = *it;
+		if (!wLab.hasAttr(WriteAttr::ArcRefcount)) {
+			/* Allow only initial non-atomic Arc::new / Box::new memcpy stores
+			 * before the first ArcRefcount FAI. */
+			if (sawArcFai || wLab.getOrdering() != llvm::AtomicOrdering::NotAtomic)
+				return false;
+		} else {
+			if (wLab.getAddr() != access.getAddr() || wLab.getSize() != access.getSize())
+				return false;
+			sawArcFai = true;
+			minFaiVal = std::min(minFaiVal, wLab.getVal().get());
+		}
+		for (auto rit = rf_succ_begin(g, &wLab), rend = rf_succ_end(g, &wLab);
+		     rit != rend; ++rit) {
+			if (!llvm::isa<FaiReadLabel>(&*rit) ||
+			    !llvm::cast<FaiReadLabel>(&*rit)->hasAttr(WriteAttr::ArcRefcount))
+				return false;
+		}
+	}
+	return sawArcFai;
+}
+
 std::optional<SVal> GenMCDriver::handleLoad(std::unique_ptr<ReadLabel> rLab)
 {
 	auto &g = getGraph();
@@ -2345,8 +2382,41 @@ std::optional<SVal> GenMCDriver::handleLoad(std::unique_ptr<ReadLabel> rLab)
 	/* Check whether the load forces us to reconsider some existing event */
 	checkReconsiderFaiSpinloop(lab);
 
+	bool pruneArcFwd = false;
+	const FaiReadLabel *arcFaiLab = nullptr;
+	if (getConf()->pruneArcRefcounts) {
+		if (auto *fLab = llvm::dyn_cast<FaiReadLabel>(lab);
+		    fLab && fLab->hasAttr(WriteAttr::ArcRefcount)) {
+			uint64_t minFaiVal = 0;
+			auto curNewVal = EE->executeAtomicRMWOperation(
+				retVal, fLab->getOpVal(), fLab->getSize(), fLab->getOp());
+			bool isAdd = (fLab->getOp() == llvm::AtomicRMWInst::Add);
+			uint64_t thresh = isAdd ? 1 : 2;
+			if (retVal.get() >= thresh && curNewVal.get() >= 1 &&
+			    isPureArcStrongCounter(g, fLab->getAccess(), minFaiVal) &&
+			    minFaiVal >= thresh) {
+				pruneArcFwd = true;
+				arcFaiLab = fLab;
+			}
+		}
+	}
+
 	/* Push all the other alternatives choices to the Stack (many maximals for wb) */
 	std::for_each(rfOptions.begin(), rfOptions.end() - 1, [&](const auto &rfs) {
+		if (pruneArcFwd && rfs.size() == 1) {
+			if (auto *altW = llvm::dyn_cast<WriteLabel>(g.getEventLabel(rfs[0].first));
+			    altW && altW->getAddr() == arcFaiLab->getAddr() &&
+			    altW->getSize() == arcFaiLab->getSize()) {
+				bool isAdd = (arcFaiLab->getOp() == llvm::AtomicRMWInst::Add);
+				uint64_t thresh = isAdd ? 1 : 2;
+				auto altVal = altW->getVal();
+				auto altNewVal = EE->executeAtomicRMWOperation(
+					altVal, arcFaiLab->getOpVal(), arcFaiLab->getSize(),
+					arcFaiLab->getOp());
+				if (altVal.get() >= thresh && altNewVal.get() >= 1)
+					return;
+			}
+		}
 		addToWorklist(lab->getStamp(),
 			      std::make_unique<ReadForwardRevisitMIXER>(lab->getPos(), rfs));
 	});
@@ -3526,6 +3596,31 @@ bool GenMCDriver::calcRevisits(const WriteLabel *sLab)
 	for (auto &l : loads) {
 		std::vector<std::vector<Event>> keepSetCandidates;
 		auto *rLab = g.getReadLabel(l);
+		if (getConf()->pruneArcRefcounts && sLab->hasAttr(WriteAttr::ArcRefcount)) {
+			if (auto *fLab = llvm::dyn_cast<FaiReadLabel>(rLab);
+			    fLab && fLab->hasAttr(WriteAttr::ArcRefcount) &&
+			    sLab->getAddr() == fLab->getAddr() &&
+			    sLab->getSize() == fLab->getSize()) {
+				uint64_t minFaiVal = 0;
+				bool isSub = (fLab->getOp() == llvm::AtomicRMWInst::Sub);
+				uint64_t thresh = isSub ? 1 : 2;
+				auto curOldVal = getReadValue(fLab);
+				auto curNewVal = getEE()->executeAtomicRMWOperation(
+					curOldVal, fLab->getOpVal(), fLab->getSize(),
+					fLab->getOp());
+				if (curOldVal.get() >= 2 && curNewVal.get() >= 1 &&
+				    sLab->getVal().get() >= thresh &&
+				    isPureArcStrongCounter(g, fLab->getAccess(), minFaiVal) &&
+				    minFaiVal >= thresh) {
+					if (std::getenv("RUSTMC_TRACE_EVERY_N")) {
+						llvm::errs() << "[arc-prune-bwd] s=" << sLab->getPos()
+							     << " r=" << fLab->getPos()
+							     << " min=" << minFaiVal << "\n";
+					}
+					continue;
+				}
+			}
+		}
 		if (getConf()->mixer) {
 			BUG_ON(getConf()->schedulePolicy != SchedulePolicy::ltr);
 			if (!l2r(l, sLab->getPos()))

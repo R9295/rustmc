@@ -56,6 +56,7 @@ public:
 	bool instructionCaching;
 	bool disableRaceDetection;
 	bool disableBAM;
+	bool pruneArcRefcounts;
 	bool ipr;
 	bool disableStopOnSystemError;
 	bool native;

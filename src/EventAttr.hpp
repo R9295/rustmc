@@ -32,6 +32,7 @@ enum class WriteAttr {
 	Final = 0x2,
 	RevBlocker = 0x4,
 	WWRacy = 0x8,
+	ArcRefcount = 0x10,
 };
 
 ENABLE_BITMASK_OPERATORS(WriteAttr);

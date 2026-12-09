@@ -111,6 +111,9 @@ static llvm::cl::opt<bool> clDisableRaceDetection("disable-race-detection",
 
 static llvm::cl::opt<bool> clDisableBAM("disable-bam", llvm::cl::cat(clGeneral),
 					llvm::cl::desc("Disable optimized barrier handling (BAM)"));
+static llvm::cl::opt<bool> clPruneArcRefcounts(
+	"prune-arc-refcounts", llvm::cl::cat(clGeneral),
+	llvm::cl::desc("Prune commutative Rust Arc strong-count revisits when count stays non-zero"));
 static llvm::cl::opt<bool> clDisableIPR("disable-ipr", llvm::cl::cat(clGeneral),
 					llvm::cl::desc("Disable in-place revisiting"));
 static llvm::cl::opt<bool>
@@ -440,6 +443,7 @@ void Config::saveConfigOptions()
 	instructionCaching = !clDisableInstructionCaching;
 	disableRaceDetection = clDisableRaceDetection;
 	disableBAM = clDisableBAM;
+	pruneArcRefcounts = clPruneArcRefcounts;
 	ipr = !clDisableIPR;
 	disableStopOnSystemError = clDisableStopOnSystemError;
 	native = clNative;

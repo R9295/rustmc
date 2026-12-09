@@ -739,6 +739,19 @@ protected:
 					});
 				vec.insert(it, lab);
 			}
+			if (auto *rLab = llvm::dyn_cast<ReadLabel>(lab)) {
+				auto sz = rLab->getSize().get();
+				if (sz > 0) {
+					uint64_t start = rLab->getAddr().get();
+					uint64_t firstChunk = start & ~15ULL;
+					uint64_t lastChunk = (start + sz - 1) & ~15ULL;
+					for (uint64_t c = firstChunk;; c += 16) {
+						readsByChunk[c].push_back(rLab);
+						if (c == lastChunk)
+							break;
+					}
+				}
+			}
 		} else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab)) {
 			addrAccesses[fLab->getFreedAddr()].frees.push_back(lab);
 		}
@@ -773,6 +786,35 @@ protected:
 			}
 			if (entry.threads.empty() && entry.frees.empty())
 				addrAccesses.erase(it);
+			if (auto *rLab = llvm::dyn_cast<ReadLabel>(lab)) {
+				auto sz = rLab->getSize().get();
+				if (sz > 0) {
+					uint64_t start = rLab->getAddr().get();
+					uint64_t firstChunk = start & ~15ULL;
+					uint64_t lastChunk = (start + sz - 1) & ~15ULL;
+					for (uint64_t c = firstChunk;; c += 16) {
+						auto cIt = readsByChunk.find(c);
+						if (cIt != readsByChunk.end()) {
+							auto &vec = cIt->second;
+							if (!vec.empty() && vec.back() == rLab) {
+								vec.pop_back();
+							} else {
+								for (auto rit = vec.rbegin(); rit != vec.rend();
+								     ++rit) {
+									if (*rit == rLab) {
+										vec.erase(std::next(rit).base());
+										break;
+									}
+								}
+							}
+							if (vec.empty())
+								readsByChunk.erase(cIt);
+						}
+						if (c == lastChunk)
+							break;
+					}
+				}
+			}
 		} else if (auto *fLab = llvm::dyn_cast<FreeLabel>(lab)) {
 			auto it = addrAccesses.find(fLab->getFreedAddr());
 			if (it == addrAccesses.end())
@@ -838,6 +880,9 @@ protected:
 
 	/* Exact-address per-thread po-sorted access index for O(T) race checking */
 	std::unordered_map<SAddr, AddrAccesses> addrAccesses;
+
+	/* 16-byte-chunk-indexed ReadLabels for O(1) ExecutionGraph::getRevisitable() */
+	std::unordered_map<uint64_t, llvm::SmallVector<const ReadLabel *, 2>> readsByChunk;
 
 	/* Pers: The ID of the recovery routine.
 	 * It should be -1 if not in recovery mode, or have the

@@ -227,14 +227,31 @@ std::vector<Event> ExecutionGraph::getRevisitable(const WriteLabel *sLab,
 	auto pendingRMW = getPendingRMW(sLab);
 	std::vector<Event> loads;
 
-	for (auto i = 0u; i < getNumThreads(); i++) {
-		for (auto j = before.getMax(i) + 1u; j < getThreadSize(i); j++) {
-			const EventLabel *lab = getEventLabel(Event(i, j));
-			if (auto *rLab = llvm::dyn_cast<ReadLabel>(lab)) {
-				if (rLab->overlaps(sLab) && rLab->isRevisitable() &&
-				    rLab->wasAddedMax())
-					loads.push_back(rLab->getPos());
+	auto sz = sLab->getSize().get();
+	if (sz > 0) {
+		uint64_t start = sLab->getAddr().get();
+		uint64_t firstChunk = start & ~15ULL;
+		uint64_t lastChunk = (start + sz - 1) & ~15ULL;
+		for (uint64_t c = firstChunk;; c += 16) {
+			auto it = readsByChunk.find(c);
+			if (it != readsByChunk.end()) {
+				for (const ReadLabel *rLab : it->second) {
+					if (rLab->getIndex() > before.getMax(rLab->getThread()) &&
+					    rLab->overlaps(sLab) && rLab->isRevisitable() &&
+					    rLab->wasAddedMax())
+						loads.push_back(rLab->getPos());
+				}
 			}
+			if (c == lastChunk)
+				break;
+		}
+		if (loads.size() > 1) {
+			std::sort(loads.begin(), loads.end(), [](const Event &a, const Event &b) {
+				return a.thread < b.thread ||
+				       (a.thread == b.thread && a.index < b.index);
+			});
+			if (firstChunk != lastChunk)
+				loads.erase(std::unique(loads.begin(), loads.end()), loads.end());
 		}
 	}
 	if (!pendingRMW.isInitializer())
