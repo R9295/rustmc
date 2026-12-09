@@ -39,6 +39,7 @@
 #ifndef LLI_INTERPRETER_H
 #define LLI_INTERPRETER_H
 
+#include "ExecutionEngineBase.hpp"
 #include "InterpreterEnumAPI.hpp"
 #include "Config.hpp"
 #include "DepTracker.hpp"
@@ -227,19 +228,7 @@ protected:
 
 llvm::raw_ostream& operator<<(llvm::raw_ostream &s, const Thread &thr);
 
-/* Pers: The state of the program -- i.e., part of the program being interpreted */
-enum class ProgramState {
-	Ctors,
-	Main,
-	Dtors,
-	Recovery
-};
-
-/* The state of the current execution */
-enum class ExecutionState {
-	Normal,
-	Replay
-};
+/* ProgramState and ExecutionState are defined in ExecutionEngineBase.hpp */
 
 struct DynamicComponents {
 
@@ -272,7 +261,9 @@ using InterpreterState = DynamicComponents;
 
 // Interpreter - This class represents the entirety of the interpreter.
 //
-class Interpreter : public ExecutionEngine, public InstVisitor<Interpreter> {
+class Interpreter : public ExecutionEngine,
+		    public ExecutionEngineBase,
+		    public InstVisitor<Interpreter> {
 
 public:
   using AnnotID = ModuleID::ID;
@@ -330,6 +321,63 @@ public:
 
   std::unique_ptr<InterpreterState> saveState();
   void restoreState(std::unique_ptr<InterpreterState>);
+
+  /*** ExecutionEngineBase overrides ***/
+  struct SavedInterpreterState : public SavedEEState {
+	  std::unique_ptr<InterpreterState> state;
+	  explicit SavedInterpreterState(std::unique_ptr<InterpreterState> s) : state(std::move(s)) {}
+  };
+  std::unique_ptr<SavedEEState> saveEEState() override {
+	  return std::make_unique<SavedInterpreterState>(saveState());
+  }
+  void restoreEEState(std::unique_ptr<SavedEEState> s) override {
+	  auto *si = static_cast<SavedInterpreterState *>(s.get());
+	  restoreState(std::move(si->state));
+  }
+  void prepareThreadForExecution(unsigned int id) override {
+	  auto &thr = getThrById(id);
+	  BUG_ON(!thr.ECStack.empty());
+	  thr.ECStack = thr.initEC;
+  }
+  void addThreadFromInfo(const ThreadInfo &ti) override {
+	  constructAddThreadFromInfo(ti);
+  }
+  void addRecoveryThread(int tid) override {
+	  createAddRecoveryThread(tid);
+  }
+  bool isThreadAlive(int tid) const override {
+	  return !getThrById(tid).ECStack.empty();
+  }
+  bool isCurThreadBlocked() const override {
+	  return getCurThr().isBlocked();
+  }
+  unsigned int getThreadGlobalInsts(int tid) const override {
+	  return getThrById(tid).globalInstructions;
+  }
+  bool isNextThreadInstLoad(int tid) const override {
+	  auto &I = getThrById(tid).ECStack.back().CurInst;
+	  auto *ci = llvm::dyn_cast<CallInst>(I);
+	  return llvm::isa<llvm::LoadInst>(I) || llvm::isa<llvm::AtomicCmpXchgInst>(I) ||
+		 llvm::isa<llvm::AtomicRMWInst>(I) ||
+		 (ci && ci->getCalledFunction() &&
+		  hasGlobalLoadSemantics(ci->getCalledFunction()->getName().str()));
+  }
+  std::string getThreadLabel(int tid) const override {
+	  std::string buf;
+	  llvm::raw_string_ostream os(buf);
+	  os << getThrById(tid);
+	  return buf;
+  }
+  std::string getThreadFunName(int tid) const override {
+	  return getThrById(tid).threadFun->getName().str();
+  }
+  std::pair<int, std::string> getThreadPrefixLOC(int tid, unsigned int idx) const override {
+	  const auto &locs = getThrById(tid).prefixLOC;
+	  if (idx < locs.size())
+		  return locs[idx];
+	  return {0, ""};
+  }
+  void printCurCallStack(llvm::raw_ostream &os) const override;
 
   Thread &constructAddThreadFromInfo(const ThreadInfo &ti) {
 	  auto *calledFun = dyn_cast<Function>(const_cast<Value *>(MI->idInfo.IDV.at(ti.funId)));

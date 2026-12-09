@@ -117,6 +117,10 @@ static llvm::cl::opt<bool>
 	clDisableStopOnSystemError("disable-stop-on-system-error", llvm::cl::cat(clGeneral),
 				   llvm::cl::desc("Do not stop verification on system errors"));
 
+static llvm::cl::opt<bool>
+	clNative("native", llvm::cl::cat(clGeneral),
+		 llvm::cl::desc("Execute natively via LLVM instrumentation + ORC JIT + cooperative fibers"));
+
 /*** Persistency options ***/
 
 static llvm::cl::opt<bool> clPersevere("persevere", llvm::cl::cat(clPersistency),
@@ -392,6 +396,14 @@ void Config::checkConfigOptions() const
 		clSchedulePolicy = SchedulePolicy::ltr;
 	}
 
+	if (clNative) {
+		if (clModelType == ModelType::IMM)
+			ERROR("--native is not supported under --imm (dependency-tracking model).\n");
+		if (clPersevere)
+			ERROR("--native is not supported with --persevere.\n");
+		clDisableInstructionCaching = true;
+	}
+
 	/* Make sure filename is a regular file */
 	if (!llvm::sys::fs::is_regular_file(clInputFile))
 		ERROR("Input file is not a regular file!\n");
@@ -425,6 +437,7 @@ void Config::saveConfigOptions()
 	disableBAM = clDisableBAM;
 	ipr = !clDisableIPR;
 	disableStopOnSystemError = clDisableStopOnSystemError;
+	native = clNative;
 
 	/* Save persistency options */
 	persevere = clPersevere;

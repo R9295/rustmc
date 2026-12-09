@@ -24,6 +24,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Alignment.h>
 #include <llvm/Support/DynamicLibrary.h>
@@ -46,6 +47,40 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 		"__rust_dealloc",
 		"__rust_realloc",
 		"__rust_alloc_zeroed",
+	};
+
+	auto replaceWithCanonicalC = [&](Function *F, Function *canonical) {
+		canonical->setCallingConv(CallingConv::C);
+		std::vector<CallBase *> callUsers;
+		for (User *U : F->users()) {
+			if (auto *CB = dyn_cast<CallBase>(U)) {
+				if (CB->getCalledOperand()->stripPointerCasts() == F)
+					callUsers.push_back(CB);
+			}
+		}
+		F->replaceAllUsesWith(canonical);
+		for (CallBase *CB : callUsers)
+			CB->setCallingConv(CallingConv::C);
+		F->eraseFromParent();
+		modified = true;
+	};
+
+	auto ensureCanonicalC = [&](Function *canonical) {
+		if (!canonical)
+			return;
+		if (canonical->getCallingConv() != CallingConv::C) {
+			canonical->setCallingConv(CallingConv::C);
+			modified = true;
+		}
+		for (User *U : canonical->users()) {
+			if (auto *CB = dyn_cast<CallBase>(U)) {
+				if (CB->getCalledOperand()->stripPointerCasts() == canonical &&
+				    CB->getCallingConv() != CallingConv::C) {
+					CB->setCallingConv(CallingConv::C);
+					modified = true;
+				}
+			}
+		}
 	};
 
 	for (const char *baseName : allocFuns) {
@@ -71,9 +106,7 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 
 		/* Replace all .NN suffixed variants with the canonical declaration */
 		for (Function *F : toFix) {
-			F->replaceAllUsesWith(canonical);
-			F->eraseFromParent();
-			modified = true;
+			replaceWithCanonicalC(F, canonical);
 		}
 
 		/* Strip the body from the canonical function itself.
@@ -84,6 +117,7 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 			canonical->setLinkage(GlobalValue::ExternalLinkage);
 			modified = true;
 		}
+		ensureCanonicalC(canonical);
 	}
 
 	/* Recent rustc emits the allocator shim under the synthetic `__rustc`
@@ -141,9 +175,7 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 			 * types match; skip defensively if they ever don't. */
 			if (F->getFunctionType() != canonical->getFunctionType())
 				continue;
-			F->replaceAllUsesWith(canonical);
-			F->eraseFromParent();
-			modified = true;
+			replaceWithCanonicalC(F, canonical);
 		}
 
 		if (canonical && !canonical->isDeclaration()) {
@@ -151,6 +183,7 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 			canonical->setLinkage(GlobalValue::ExternalLinkage);
 			modified = true;
 		}
+		ensureCanonicalC(canonical);
 	}
 
 	/* Canonicalise the default Rust allocator implementation symbols
@@ -190,9 +223,7 @@ auto FixRustAllocLTOPass::run(Module &M, ModuleAnalysisManager &MAM) -> Preserve
 			}
 			if (F->getFunctionType() != canonical->getFunctionType())
 				continue;
-			F->replaceAllUsesWith(canonical);
-			F->eraseFromParent();
-			modified = true;
+			replaceWithCanonicalC(F, canonical);
 		}
 	}
 

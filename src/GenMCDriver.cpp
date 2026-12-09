@@ -27,6 +27,7 @@
 #include "CombinatoricUtils.hpp"
 #include "GraphIterators.hpp"
 #include "Interpreter.h"
+#include "NativeExecutionEngine.hpp"
 #include "Static/LLVMModule.hpp"
 #include "LabelVisitor.hpp"
 #include "Logger.hpp"
@@ -65,10 +66,15 @@ GenMCDriver::GenMCDriver(std::shared_ptr<const Config> conf, std::unique_ptr<llv
 	if (hasBounder)
 		bounder = BoundDecider::create(getConf()->boundType);
 
-	/* Create an interpreter for the program's instructions */
-	std::string buf;
-	EE = llvm::Interpreter::create(std::move(mod), std::move(modInfo), this, getConf(),
-				       getAddrAllocator(), &buf);
+	/* Create the execution engine (native ORC JIT + fibers, or LLVM interpreter) */
+	if (getConf()->native) {
+		EE = NativeExecutionEngine::create(std::move(mod), std::move(modInfo), this,
+						   getConf(), getAddrAllocator());
+	} else {
+		std::string buf;
+		EE = llvm::Interpreter::create(std::move(mod), std::move(modInfo), this, getConf(),
+					       getAddrAllocator(), &buf);
+	}
 
 	/* Set up a random-number generator (for the scheduler) */
 	std::random_device rd;
@@ -253,9 +259,8 @@ void GenMCDriver::resetThreadPrioritization() { threadPrios.clear(); }
 
 bool GenMCDriver::isSchedulable(int thread) const
 {
-	auto &thr = getEE()->getThrById(thread);
 	auto *lab = getGraph().getLastThreadLabel(thread);
-	return !thr.ECStack.empty() && !lab->isTerminator();
+	return getEE()->isThreadAlive(thread) && !lab->isTerminator();
 }
 
 bool GenMCDriver::schedulePrioritized()
@@ -300,14 +305,7 @@ bool GenMCDriver::scheduleNextLTR()
 
 bool GenMCDriver::isNextThreadInstLoad(int tid)
 {
-	auto &I = getEE()->getThrById(tid).ECStack.back().CurInst;
-
-	/* Overapproximate with function calls some of which might be modeled as loads */
-	auto *ci = llvm::dyn_cast<CallInst>(I);
-	return llvm::isa<llvm::LoadInst>(I) || llvm::isa<llvm::AtomicCmpXchgInst>(I) ||
-	       llvm::isa<llvm::AtomicRMWInst>(I) ||
-	       (ci && ci->getCalledFunction() &&
-		hasGlobalLoadSemantics(ci->getCalledFunction()->getName().str()));
+	return getEE()->isNextThreadInstLoad(tid);
 }
 
 bool GenMCDriver::scheduleNextWF()
@@ -320,7 +318,7 @@ bool GenMCDriver::scheduleNextWF()
 		if (!isSchedulable(i))
 			continue;
 
-		if (g.containsPos(Event(i, EE->getThrById(i).globalInstructions + 1))) {
+		if (g.containsPos(Event(i, EE->getThreadGlobalInsts(i) + 1))) {
 			EE->scheduleThread(i);
 			return true;
 		}
@@ -374,7 +372,7 @@ bool GenMCDriver::scheduleNextWFR()
 		if (!isSchedulable(i))
 			continue;
 
-		if (g.containsPos(Event(i, EE->getThrById(i).globalInstructions + 1))) {
+		if (g.containsPos(Event(i, EE->getThreadGlobalInsts(i) + 1))) {
 			EE->scheduleThread(i);
 			return true;
 		}
@@ -461,10 +459,8 @@ void GenMCDriver::handleExecutionStart()
 		if (i == g.getRecoveryRoutineId())
 			continue;
 
-		/* Otherwise, initialize ECStacks in interpreter */
-		auto &thr = getEE()->getThrById(i);
-		BUG_ON(!thr.ECStack.empty());
-		thr.ECStack = thr.initEC;
+		/* Otherwise, initialize thread execution state in EE */
+		getEE()->prepareThreadForExecution(i);
 	}
 }
 
@@ -521,7 +517,7 @@ bool GenMCDriver::tryOptimizeScheduling(Event pos)
 		DriverHandlerDispatcher dispatcher(this);
 		dispatcher.visit(vlab);
 		if (llvm::isa<BlockLabel>(getGraph().getLastThreadLabel(vlab->getThread())) ||
-		    isMoot() || getEE()->getCurThr().isBlocked() || isHalting())
+		    isMoot() || getEE()->isCurThreadBlocked() || isHalting())
 			return true;
 	}
 	return true;
@@ -594,14 +590,14 @@ void GenMCDriver::trackExecutionBound()
 
 bool GenMCDriver::isExecutionBlocked() const
 {
-	return std::any_of(
-		getEE()->threads_begin(), getEE()->threads_end(), [this](const llvm::Thread &thr) {
-			// FIXME: was thr.isBlocked()
-			auto &g = getGraph();
-			if (thr.id >= g.getNumThreads() || g.isThreadEmpty(thr.id)) // think rec
-				return false;
-			return llvm::isa<BlockLabel>(g.getLastThreadLabel(thr.id));
-		});
+	auto &g = getGraph();
+	for (auto tid = 0u; tid < getEE()->getNumThreads(); ++tid) {
+		if (tid >= g.getNumThreads() || g.isThreadEmpty(tid))
+			continue;
+		if (llvm::isa<BlockLabel>(g.getLastThreadLabel(tid)))
+			return true;
+	}
+	return false;
 }
 
 void GenMCDriver::updateStSpaceEstimation()
@@ -695,7 +691,7 @@ void GenMCDriver::handleRecoveryStart()
 
 	/* Create a thread for the interpreter, and appropriately
 	 * add it to the thread list (pthread_create() style) */
-	EE->createAddRecoveryThread(tid);
+	EE->addRecoveryThread(tid);
 
 	/* Finally, do all necessary preparations in the interpreter */
 	getEE()->setupRecoveryRoutine(tid);
@@ -912,7 +908,7 @@ std::vector<ThreadInfo> createExecutionContext(const ExecutionGraph &g)
 }
 
 static ExecutionGraph *gActiveGraphForDiag = nullptr;
-static llvm::Interpreter *gActiveEEForDiag = nullptr;
+static ExecutionEngineBase *gActiveEEForDiag = nullptr;
 static void diagSigUsr1Handler(int)
 {
 	if (gActiveGraphForDiag) {
@@ -920,13 +916,9 @@ static void diagSigUsr1Handler(int)
 			     << " max_stamp=" << gActiveGraphForDiag->getMaxStamp() << "\n";
 	}
 	if (gActiveEEForDiag) {
-		llvm::errs() << "[SIGUSR1] Rust ECStack:\n";
-		for (const auto &sf : gActiveEEForDiag->ECStack()) {
-			if (sf.CurFunction)
-				llvm::errs() << "  "
-					     << llvm::demangle(sf.CurFunction->getName().str())
-					     << "\n";
-		}
+		llvm::errs() << "[SIGUSR1] Rust Stack:";
+		gActiveEEForDiag->printCurCallStack(llvm::errs());
+		llvm::errs() << "\n";
 	}
 	llvm::errs() << "[SIGUSR1] C++ Stack:\n";
 	llvm::sys::PrintStackTrace(llvm::errs(), 0);
@@ -1080,12 +1072,7 @@ EventLabel *GenMCDriver::addLabelToGraph(std::unique_ptr<EventLabel> lab)
 				   .count();
 		llvm::errs() << "[progress +" << sec << "s] " << addedLab->getPos()
 			     << " thrs=" << g.getNumThreads() << " stack:";
-		const auto &ec = getEE()->ECStack();
-		size_t start = ec.size() > 5 ? ec.size() - 5 : 0;
-		for (size_t i = start; i < ec.size(); ++i) {
-			if (ec[i].CurFunction)
-				llvm::errs() << " -> " << llvm::demangle(ec[i].CurFunction->getName().str());
-		}
+		getEE()->printCurCallStack(llvm::errs());
 		llvm::errs() << "\n";
 		llvm::errs().flush();
 	}
@@ -1882,8 +1869,8 @@ bool GenMCDriver::isSymmetricToSR(int candidate, Event parent, const ThreadInfo 
 	 * symmetric, but we cannot deem it */
 	auto tipSymmetry = [&]() {
 		LOG_ONCE("possible-symmetry", VerbosityLevel::Tip)
-			<< "Threads (" << getEE()->getThrById(cInfo.id) << ") and ("
-			<< getEE()->getThrById(info.id)
+			<< "Threads (" << getEE()->getThreadLabel(cInfo.id) << ") and ("
+			<< getEE()->getThreadLabel(info.id)
 			<< ") could benefit from symmetry reduction."
 			<< " Consider using __VERIFIER_spawn_symmetric().\n";
 	};
@@ -1953,7 +1940,7 @@ int GenMCDriver::handleThreadCreate(std::unique_ptr<ThreadCreateLabel> tcLab)
 	auto *lab = llvm::dyn_cast<ThreadCreateLabel>(addLabelToGraph(std::move(tcLab)));
 
 	/* Prepare the execution context for the new thread */
-	EE->constructAddThreadFromInfo(lab->getChildInfo());
+	EE->addThreadFromInfo(lab->getChildInfo());
 
 	/* If the thread does not exist in the graph, make an entry for it */
 	if (cid == (long)g.getNumThreads()) {
@@ -2784,11 +2771,8 @@ void GenMCDriver::reportError(const ErrorDetails &details)
 		}
 		if (!details.msg.empty())
 			llvm::errs() << "  msg=" << details.msg << "\n";
-		for (const auto &sf : getEE()->ECStack()) {
-			if (sf.CurFunction) {
-				llvm::errs() << "  " << llvm::demangle(sf.CurFunction->getName().str()) << "\n";
-			}
-		}
+		getEE()->printCurCallStack(llvm::errs());
+		llvm::errs() << "\n";
 		llvm::errs().flush();
 		if (details.shouldHalt) {
 			halt(details.type);
@@ -2797,9 +2781,9 @@ void GenMCDriver::reportError(const ErrorDetails &details)
 	}
 
 	/* Print a basic error message and the graph.
-	 * We have to save the interpreter state as replaying will
+	 * We have to save the execution engine state as replaying will
 	 * destroy the current execution stack */
-	auto iState = getEE()->saveState();
+	auto iState = getEE()->saveEEState();
 
 	getEE()->replayExecutionBefore(*getReplayView());
 
@@ -2827,7 +2811,7 @@ void GenMCDriver::reportError(const ErrorDetails &details)
 	if (!getConf()->dotFile.empty())
 		dotPrintToFile(getConf()->dotFile, errLab, details.racyLab);
 
-	getEE()->restoreState(std::move(iState));
+	getEE()->restoreEEState(std::move(iState));
 
 	if (details.shouldHalt)
 		halt(details.type);
@@ -3126,7 +3110,7 @@ void GenMCDriver::revisitInPlace(const BackwardRevisit &br)
 						<< getGraph(););
 
 	EE->resetThread(rLab->getThread());
-	EE->getThrById(rLab->getThread()).ECStack = EE->getThrById(rLab->getThread()).initEC;
+	EE->prepareThreadForExecution(rLab->getThread());
 	threadPrios = {rLab->getPos()};
 }
 
@@ -3590,8 +3574,9 @@ WriteLabel *GenMCDriver::completeRevisitedRMW(const ReadLabel *rLab)
 		 * and we cannot get the value in that case (but it will also not be an RMW)
 		 */
 		auto rfVal = getReadValue(rLab);
-		result = getEE()->executeAtomicRMWOperation(rfVal, faiLab->getOpVal(),
-							    faiLab->getSize(), faiLab->getOp());
+		result = ExecutionEngineBase::computeAtomicRMWOperation(rfVal, faiLab->getOpVal(),
+									faiLab->getSize(),
+									faiLab->getOp());
 		if (llvm::isa<BIncFaiReadLabel>(faiLab) && result == SVal(0))
 			result = getBarrierInitValue(rLab->getAccess());
 		wattr = faiLab->getAttr();
@@ -4215,8 +4200,7 @@ void GenMCDriver::printGraph(bool printMetadata /* false */,
 
 	/* Print the graph */
 	for (auto i = 0u; i < g.getNumThreads(); i++) {
-		auto &thr = EE->getThrById(i);
-		s << thr;
+		s << EE->getThreadLabel(i);
 		if (getConf()->symmetryReduction) {
 			if (auto *bLab = g.getFirstThreadLabel(i)) {
 				auto symm = bLab->getSymmetricTid();
@@ -4233,8 +4217,9 @@ void GenMCDriver::printGraph(bool printMetadata /* false */,
 			s << printer.toString(*lab);
 			GENMC_DEBUG(s.resetColor(););
 			GENMC_DEBUG(if (getConf()->printStamps) s << " @ " << lab->getStamp(););
-			if (printMetadata && thr.prefixLOC[j].first && shouldPrintLOC(lab)) {
-				executeMDPrint(lab, thr.prefixLOC[j], getConf()->inputFile, s);
+			auto loc = EE->getThreadPrefixLOC(i, j);
+			if (printMetadata && loc.first && shouldPrintLOC(lab)) {
+				executeMDPrint(lab, loc, getConf()->inputFile, s);
 			}
 			s << "\n";
 		}
@@ -4290,9 +4275,8 @@ void GenMCDriver::dotPrintToFile(const std::string &filename, const EventLabel *
 
 	/* Print all nodes with each thread represented by a cluster */
 	for (auto i = 0u; i < before->size(); i++) {
-		auto &thr = EE->getThrById(i);
-		ss << "subgraph cluster_" << thr.id << "{\n";
-		ss << "\tlabel=\"" << thr.threadFun->getName().str() << "()\"\n";
+		ss << "subgraph cluster_" << i << "{\n";
+		ss << "\tlabel=\"" << EE->getThreadFunName(i) << "()\"\n";
 		for (auto j = 1; j <= before->getMax(i); j++) {
 			auto *lab = g.getEventLabel(Event(i, j));
 
@@ -4302,9 +4286,10 @@ void GenMCDriver::dotPrintToFile(const std::string &filename, const EventLabel *
 			ss << printer.toString(*lab);
 
 			/* And then, print the corresponding line number */
-			if (thr.prefixLOC[j].first && shouldPrintLOC(lab)) {
+			auto loc = EE->getThreadPrefixLOC(i, j);
+			if (loc.first && shouldPrintLOC(lab)) {
 				ss << " <FONT COLOR=\"gray\">";
-				executeMDPrint(lab, thr.prefixLOC[j], getConf()->inputFile, ss);
+				executeMDPrint(lab, loc, getConf()->inputFile, ss);
 				ss << "</FONT>";
 			}
 
@@ -4320,7 +4305,6 @@ void GenMCDriver::dotPrintToFile(const std::string &filename, const EventLabel *
 
 	/* Print relations between events (po U rf) */
 	for (auto i = 0u; i < before->size(); i++) {
-		auto &thr = EE->getThrById(i);
 		for (auto j = 0; j <= before->getMax(i); j++) {
 			auto *lab = g.getEventLabel(Event(i, j));
 
@@ -4334,7 +4318,7 @@ void GenMCDriver::dotPrintToFile(const std::string &filename, const EventLabel *
 					<< "\"[color=green, constraint=false]\n";
 			}
 			if (auto *bLab = llvm::dyn_cast<ThreadStartLabel>(lab)) {
-				if (thr.id == 0)
+				if (i == 0)
 					continue;
 				ss << "\"" << bLab->getParentCreate() << "\" -> \""
 				   << bLab->getPos().next() << "\"[color=blue, constraint=false]\n";
@@ -4358,7 +4342,7 @@ void GenMCDriver::recPrintTraceBefore(const Event &e, View &a,
 
 	auto ai = a.getMax(e.thread);
 	a.setMax(e);
-	auto &thr = getEE()->getThrById(e.thread);
+	auto funName = getEE()->getThreadFunName(e.thread);
 	for (int i = ai; i <= e.index; i++) {
 		const EventLabel *lab = g.getEventLabel(Event(e.thread, i));
 		if (auto *rLab = llvm::dyn_cast<ReadLabel>(lab))
@@ -4378,7 +4362,8 @@ void GenMCDriver::recPrintTraceBefore(const Event &e, View &a,
 		 * (it is the store of the PID) */
 		if (i > 0 && llvm::isa<ThreadCreateLabel>(g.getPreviousLabel(lab)))
 			continue;
-		Parser::parseInstFromMData(thr.prefixLOC[i], thr.threadFun->getName().str(), ss);
+		auto loc = getEE()->getThreadPrefixLOC(e.thread, i);
+		Parser::parseInstFromMData(loc, funName, ss);
 	}
 	return;
 }

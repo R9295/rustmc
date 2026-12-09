@@ -22,6 +22,9 @@ run_genmc_discover() {
   [ -n "${RUST_TEST_FILTER:-}" ] && filter_args+=("--rust-test-filter=${RUST_TEST_FILTER}")
 
   local extra_flags=()
+  if [ "${RUSTMC_NATIVE:-0}" = "1" ]; then
+    extra_flags+=("--native")
+  fi
   if [ -n "${RUSTMC_EXTRA_GENMC_FLAGS:-}" ]; then
     if [[ "${RUSTMC_EXTRA_GENMC_FLAGS}" == *$'\n'* ]]; then
       while IFS= read -r line; do
@@ -29,7 +32,7 @@ run_genmc_discover() {
       done <<< "${RUSTMC_EXTRA_GENMC_FLAGS}"
     else
       # shellcheck disable=SC2206
-      extra_flags=(${RUSTMC_EXTRA_GENMC_FLAGS})
+      extra_flags+=(${RUSTMC_EXTRA_GENMC_FLAGS})
     fi
   fi
 

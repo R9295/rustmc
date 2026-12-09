@@ -69,7 +69,8 @@ matches as a substring (no `--exact`). Target/feature/package flags such as
 Traces and a summary are written under target/rustmc/ in the crate.
 
 ENVIRONMENT:
-    RUSTMC_HOME   Path to a RustMC source checkout (overrides asset lookup).
+    RUSTMC_HOME     Path to a RustMC source checkout (overrides asset lookup).
+    RUSTMC_NATIVE=1 Use native JIT + fiber execution backend (full rustc -O3/SIMD).
 EOF
     exit 0
     ;;
@@ -177,7 +178,11 @@ PROJECT_NAME=$(printf '%s' "$PROJECT_NAME" | tr '-' '_')
 
 # Output locations (kept inside target/ so they are ignored & cleaned by cargo).
 OUT_ROOT="$CRATE_DIR/target/rustmc"
-IR_TARGET="$OUT_ROOT/ir"
+if [ "${RUSTMC_NATIVE:-0}" = "1" ]; then
+  IR_TARGET="$OUT_ROOT/ir-native"
+else
+  IR_TARGET="$OUT_ROOT/ir"
+fi
 TRACE_DIR="$OUT_ROOT/traces"
 WORKDIR="$OUT_ROOT/work"
 DEPS_DIR="$IR_TARGET/debug/deps"

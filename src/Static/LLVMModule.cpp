@@ -69,7 +69,11 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Passes/PassBuilder.h>
+#if __has_include(<llvm/Plugins/PassPlugin.h>)
+#include <llvm/Plugins/PassPlugin.h>
+#else
 #include <llvm/Passes/PassPlugin.h>
+#endif
 #include <llvm/Support/Debug.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -295,7 +299,7 @@ static std::string extractFirstGenericArg(const std::string &dem, size_t ltPos)
 	return {};
 }
 
-static bool lowerRustMutexes(llvm::Module &mod, bool trace)
+static bool lowerRustMutexes(llvm::Module &mod, bool trace, bool skipCryptoOverrides = false)
 {
 	bool hasGlobalStdCondvar = false;
 	std::unordered_set<std::string> condvarMutexTypes;
@@ -350,8 +354,8 @@ static bool lowerRustMutexes(llvm::Module &mod, bool trace)
 	size_t loweredSha = 0;
 
 	/* 0. Lower sha2::sha256::compress256 and blake3::portable::compress_{in_place,xof}
-	 * to exact native crypto intrinsics */
-	{
+	 * to exact native crypto intrinsics (interpreter only; native mode runs them natively) */
+	if (!skipCryptoOverrides) {
 		auto *i64Ty = llvm::Type::getInt64Ty(ctx);
 		auto *voidTy = llvm::Type::getVoidTy(ctx);
 		auto shaFn = mod.getOrInsertFunction(
@@ -811,7 +815,7 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 	}
 	logPhase("after GlobalDCE");
 
-	if (lowerRustMutexes(mod, traceTransform)) {
+	if (lowerRustMutexes(mod, traceTransform, conf->native)) {
 		llvm::ModulePassManager postMutexDce;
 		postMutexDce.addPass(llvm::GlobalDCEPass());
 		postMutexDce.run(mod, mam);
@@ -851,18 +855,23 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 		logPhase(name);
 	};
 
-	runFpm("after ExpandReductionsPass", llvm::ExpandReductionsPass());
-	{
-		ScalarizerPassOptions opts;
-		opts.ScalarizeLoadStore = true;
-		runFpm("after ScalarizerPass", ScalarizerPass(opts));
+	if (!conf->native) {
+		runFpm("after ExpandReductionsPass", llvm::ExpandReductionsPass());
+		{
+			ScalarizerPassOptions opts;
+			opts.ScalarizeLoadStore = true;
+			runFpm("after ScalarizerPass", ScalarizerPass(opts));
+		}
+		runFpm("after FoldInterpreterUnsupportedConstants",
+		       FoldInterpreterUnsupportedConstants());
+		runFpm("after PromoteMemcpy", PromoteMemcpy());
+		runFpm("after PromoteMemIntrinsicPass", PromoteMemIntrinsicPass());
+		runFpm("after PromoteMemMove", PromoteMemMove());
+		runFpm("after PromotePause", PromotePause());
+		runFpm("after IntrinsicLoweringPass", IntrinsicLoweringPass());
+	} else {
+		runFpm("after PromotePause", PromotePause());
 	}
-	runFpm("after FoldInterpreterUnsupportedConstants", FoldInterpreterUnsupportedConstants());
-	runFpm("after PromoteMemcpy", PromoteMemcpy());
-	runFpm("after PromoteMemIntrinsicPass", PromoteMemIntrinsicPass());
-	runFpm("after PromoteMemMove", PromoteMemMove());
-	runFpm("after PromotePause", PromotePause());
-	runFpm("after IntrinsicLoweringPass", IntrinsicLoweringPass());
 
 	/* Verify module after preLinkMGR passes */
 	if (llvm::verifyModule(mod, &llvm::errs())) {

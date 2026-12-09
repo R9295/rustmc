@@ -24,6 +24,7 @@
 #include "Config.hpp"
 #include "DepInfo.hpp"
 #include "EventLabel.hpp"
+#include "ExecutionEngineBase.hpp"
 #include "ExecutionGraph.hpp"
 #include "SAddrAllocator.hpp"
 #include "Trie.hpp"
@@ -308,6 +309,12 @@ public:
 	/* Returns a pointer to the user configuration */
 	const Config *getConf() const { return userConf.get(); }
 
+	/* Returns true if this driver is shutting down */
+	bool isHalting() const;
+
+	/* Returns true if this execution is moot */
+	bool isMoot() const { return isMootExecution; }
+
 	virtual ~GenMCDriver();
 
 protected:
@@ -319,7 +326,7 @@ protected:
 	GenMCDriver &operator=(GenMCDriver const &) = delete;
 
 	/* Returns a pointer to the interpreter */
-	llvm::Interpreter *getEE() const { return EE.get(); }
+	ExecutionEngineBase *getEE() const { return EE.get(); }
 
 	/* Returns a reference to the current execution */
 	Execution &getExecution() { return execStack.back(); }
@@ -500,12 +507,6 @@ private:
 	/* Returns whether a revisit results to a valid execution
 	 * (e.g., consistent, accessing allocated memory, etc) */
 	bool isRevisitValid(const Revisit &revisit);
-
-	/* Returns true if this driver is shutting down */
-	bool isHalting() const;
-
-	/* Returns true if this execution is moot */
-	bool isMoot() const { return isMootExecution; }
 
 	/* Opt: Mark current execution as moot/normal */
 	void moot() { isMootExecution = true; }
@@ -948,7 +949,7 @@ private:
 	std::shared_ptr<const Config> userConf;
 
 	/* The interpreter used by the driver */
-	std::unique_ptr<llvm::Interpreter> EE;
+	std::unique_ptr<ExecutionEngineBase> EE;
 
 	/* Execution stack */
 	std::vector<Execution> execStack;

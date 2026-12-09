@@ -116,6 +116,7 @@ public:
 	}
 
 	[[nodiscard]] auto get() const -> Width { return addr; }
+	[[nodiscard]] auto getAddress() const -> Width { return addr & addressMask; }
 
 	/* Return the byte number */
 	auto getByte() const -> int { return addr & byteMask; }

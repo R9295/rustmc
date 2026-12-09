@@ -4,7 +4,11 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/Passes/PassBuilder.h>
+#if __has_include(<llvm/Plugins/PassPlugin.h>)
+#include <llvm/Plugins/PassPlugin.h>
+#else
 #include <llvm/Passes/PassPlugin.h>
+#endif
 #include <llvm/Analysis/ConstantFolding.h>
 #if LLVM_VERSION_MAJOR >= 23
 #include <llvm/IR/ConstantFold.h>

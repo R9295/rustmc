@@ -21,6 +21,7 @@
 #include "Config.hpp"
 #include "DriverFactory.hpp"
 #include "Error.hpp"
+#include "NativeExecutionEngine.hpp"
 #include "RustTestDiscovery.hpp"
 #include "Static/LLVMModule.hpp"
 #include "config.h"
@@ -203,6 +204,7 @@ auto main(int argc, char **argv) -> int
 	PRINT(VerbosityLevel::Error) << "*** Compilation complete.\n";
 
 	/* Discover Rust test functions if requested (before transforms) */
+	std::vector<std::string> entryDisplayNames;
 	if (conf->discoverRustTests) {
 		auto tests = discoverRustTests(*module, conf->rustTestFilter);
 		if (tests.empty()) {
@@ -224,8 +226,10 @@ auto main(int argc, char **argv) -> int
 		}
 
 		conf->programEntryFuns.clear();
-		for (const auto &t : tests)
+		for (const auto &t : tests) {
 			conf->programEntryFuns.push_back(t.mangledName);
+			entryDisplayNames.push_back(t.demangledName);
+		}
 		conf->programEntryFun = conf->programEntryFuns[0];
 	}
 
@@ -255,15 +259,26 @@ auto main(int argc, char **argv) -> int
 			return EVERIFY;
 	}
 
+	/* In --native mode, instrument and ORC-JIT compile the module ONCE up front
+	 * so every test (including forked per-test children) inherits the compiled
+	 * machine code via CoW with zero re-cloning and zero re-compilation. */
+	if (conf->native) {
+		auto compiled = NativeCompiledModule::compile(std::move(module), std::move(ctx),
+							      conf->programEntryFuns);
+		NativeExecutionEngine::setPrebuiltModule(std::move(compiled));
+		modInfo.reset();
+	}
+
 	/* Verify each entry function */
 	int overallResult = 0;
 	for (size_t i = 0; i < conf->programEntryFuns.size(); ++i) {
 		const auto &entryFun = conf->programEntryFuns[i];
 		conf->programEntryFun = entryFun;
 
-		auto displayName = conf->discoverRustTests
-					  ? llvm::demangle(entryFun)
-					  : entryFun;
+		auto displayName = (i < entryDisplayNames.size())
+					   ? entryDisplayNames[i]
+					   : (conf->discoverRustTests ? llvm::demangle(entryFun)
+								      : entryFun);
 
 		if (conf->programEntryFuns.size() > 1) {
 			PRINT(VerbosityLevel::Error)
@@ -296,11 +311,16 @@ auto main(int argc, char **argv) -> int
 			/* Run verification with per-test timeout using fork */
 			auto pid = fork();
 			if (pid == 0) {
-				/* Child has its own copy of module via fork */
-				auto cloneCtx = std::make_unique<llvm::LLVMContext>();
-				auto clonedMod = LLVMModule::cloneModule(module, cloneCtx);
-				auto clonedMI = modInfo->clone(*clonedMod);
-				res = GenMCDriver::verify(conf, std::move(clonedMod), std::move(clonedMI));
+				if (conf->native) {
+					res = GenMCDriver::verify(conf, nullptr, nullptr);
+				} else {
+					/* Child has its own copy of module via fork */
+					auto cloneCtx = std::make_unique<llvm::LLVMContext>();
+					auto clonedMod = LLVMModule::cloneModule(module, cloneCtx);
+					auto clonedMI = modInfo->clone(*clonedMod);
+					res = GenMCDriver::verify(conf, std::move(clonedMod),
+								  std::move(clonedMI));
+				}
 				printVerificationResults(conf, testBegin, res);
 				llvm::outs().flush();
 				llvm::errs().flush();
@@ -331,7 +351,9 @@ auto main(int argc, char **argv) -> int
 				}
 			}
 		} else {
-			if (isLast) {
+			if (conf->native) {
+				res = GenMCDriver::verify(conf, nullptr, nullptr);
+			} else if (isLast) {
 				res = GenMCDriver::verify(conf, std::move(module), std::move(modInfo));
 			} else {
 				auto cloneCtx = std::make_unique<llvm::LLVMContext>();
@@ -356,6 +378,8 @@ auto main(int argc, char **argv) -> int
 			close(savedErr);
 		}
 	}
+
+	NativeExecutionEngine::setPrebuiltModule(nullptr);
 
 	/* TODO: Check globalContext.destroy() and llvm::shutdown() */
 	return overallResult;

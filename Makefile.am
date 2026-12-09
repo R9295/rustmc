@@ -60,8 +60,11 @@ libgenmc_a_SOURCES = \
   src/EventAttr.hpp \
   src/EventLabel.cpp src/EventLabel.hpp \
   src/Execution.cpp \
+  src/ExecutionEngineBase.hpp \
   src/ExecutionGraph.cpp src/ExecutionGraph.hpp \
   src/ExternalFunctions.cpp \
+  src/NativeExecutionEngine.cpp src/NativeExecutionEngine.hpp \
+  src/Static/Transforms/NativeInstrumentPass.cpp src/Static/Transforms/NativeInstrumentPass.hpp \
   src/Static/Transforms/FunctionInlinerPass.cpp src/Static/Transforms/FunctionInlinerPass.hpp \
   src/GenMCDriver.cpp src/GenMCDriver.hpp \
   src/GraphIterators.hpp \

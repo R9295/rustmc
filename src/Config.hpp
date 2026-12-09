@@ -58,6 +58,7 @@ public:
 	bool disableBAM;
 	bool ipr;
 	bool disableStopOnSystemError;
+	bool native;
 
 	/*** Persistency options ***/
 	bool persevere;

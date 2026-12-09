@@ -44,6 +44,7 @@
 #include "LLVMUtils.hpp"
 #include <cstring>
 #include <llvm/CodeGen/IntrinsicLowering.h>
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Format.h>
@@ -80,6 +81,16 @@ llvm::raw_ostream &llvm::operator<<(llvm::raw_ostream &s, const Thread &thr)
 {
 	return s << "<" << thr.parentId << ", " << thr.id << ">"
 		 << " " << thr.threadFun->getName().str();
+}
+
+void Interpreter::printCurCallStack(llvm::raw_ostream &os) const
+{
+	const auto &ec = getCurThr().ECStack;
+	size_t start = ec.size() > 8 ? ec.size() - 8 : 0;
+	for (size_t i = start; i < ec.size(); ++i) {
+		if (ec[i].CurFunction)
+			os << " -> " << llvm::demangle(ec[i].CurFunction->getName().str());
+	}
 }
 
 std::unique_ptr<InterpreterState> Interpreter::saveState()
