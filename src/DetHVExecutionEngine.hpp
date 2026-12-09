@@ -84,7 +84,8 @@ struct DetHVCompiledModule {
 
 	static std::shared_ptr<DetHVCompiledModule>
 	compile(std::unique_ptr<llvm::Module> M, std::unique_ptr<llvm::LLVMContext> Ctx,
-		const std::vector<std::string> &entryFuns);
+		const std::vector<std::string> &entryFuns,
+		const std::vector<std::string> &noopThreads = {});
 };
 
 class DetHVExecutionEngine : public ExecutionEngineBase {

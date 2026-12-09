@@ -265,7 +265,8 @@ auto main(int argc, char **argv) -> int
 	 * zero re-cloning and zero re-compilation. */
 	if (conf->dethv) {
 		auto compiled = DetHVCompiledModule::compile(std::move(module), std::move(ctx),
-							     conf->programEntryFuns);
+							     conf->programEntryFuns,
+							     conf->noopThreads);
 		DetHVExecutionEngine::setPrebuiltModule(std::move(compiled));
 		modInfo.reset();
 	} else if (conf->native) {

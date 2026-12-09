@@ -324,7 +324,7 @@ private:
 
 	void guardNoopThreadJoins()
 	{
-		if (forDetHV || noopThreads.empty())
+		if (noopThreads.empty())
 			return;
 		for (auto &F : M) {
 			if (F.isDeclaration())
@@ -402,18 +402,16 @@ private:
 			"__genmc_rt_atomicrmw",
 			FunctionType::get(i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty},
 					  false));
-		if (!forDetHV) {
-			fnAtomicRMWAttr = M.getOrInsertFunction(
-				"__genmc_rt_atomicrmw_attr",
-				FunctionType::get(
-					i64Ty,
-					{ptrTy, i64Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty},
-					false));
-			fnNoopThreadEnter = M.getOrInsertFunction(
-				"__genmc_rt_noop_thread_enter", FunctionType::get(voidTy, {}, false));
-			fnNoopThreadExit = M.getOrInsertFunction(
-				"__genmc_rt_noop_thread_exit", FunctionType::get(voidTy, {}, false));
-		}
+		fnAtomicRMWAttr = M.getOrInsertFunction(
+			"__genmc_rt_atomicrmw_attr",
+			FunctionType::get(
+				i64Ty,
+				{ptrTy, i64Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty},
+				false));
+		fnNoopThreadEnter = M.getOrInsertFunction(
+			"__genmc_rt_noop_thread_enter", FunctionType::get(voidTy, {}, false));
+		fnNoopThreadExit = M.getOrInsertFunction(
+			"__genmc_rt_noop_thread_exit", FunctionType::get(voidTy, {}, false));
 		fnFence = M.getOrInsertFunction(
 			"__genmc_rt_fence",
 			FunctionType::get(voidTy, {i32Ty, i32Ty}, false));
@@ -1119,7 +1117,7 @@ private:
 		std::vector<CallInst *> noopThreadCalls;
 		std::vector<ReturnInst *> returns;
 		bool fnIsNoopThread =
-			!forDetHV && !noopThreads.empty() && matchesNoopThreads(demangleClean(F.getName()));
+			!noopThreads.empty() && matchesNoopThreads(demangleClean(F.getName()));
 
 		for (auto &I : instructions(F)) {
 			if (auto *LI = dyn_cast<LoadInst>(&I)) {
@@ -1171,7 +1169,7 @@ private:
 							isMemLib = true;
 						}
 					}
-					if (!forDetHV && !isMemLib && !fnIsNoopThread &&
+					if (!isMemLib && !fnIsNoopThread &&
 					    !CI->isInlineAsm() && callInlinedInNoopThread(CI)) {
 						auto *callee = CI->getCalledFunction();
 						if (!callee ||
@@ -1390,12 +1388,12 @@ private:
 			Value *ptr = normalizePtr(B, RMW->getPointerOperand());
 			Value *val64 = scalarToI64(B, RMW->getValOperand());
 			uint32_t locId = getLocId(RMW);
-			uint32_t wattr = (!forDetHV && isArcRefcountInst(RMW))
+			uint32_t wattr = isArcRefcountInst(RMW)
 						 ? static_cast<uint32_t>(WriteAttr::ArcRefcount)
 						 : static_cast<uint32_t>(WriteAttr::None);
 
 			Value *old64 = nullptr;
-			if (!forDetHV && wattr != 0) {
+			if (wattr != 0) {
 				old64 = B.CreateCall(
 					fnAtomicRMWAttr,
 					{ptr, val64, ConstantInt::get(i32Ty, size),

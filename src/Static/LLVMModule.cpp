@@ -1014,7 +1014,7 @@ auto transformLLVMModule(llvm::Module &mod, ModuleInfo &MI,
 	}
 	logPhase("after GlobalDCE");
 
-	if (lowerRustMutexes(mod, traceTransform, /*skipCryptoOverrides=*/conf->dethv)) {
+	if (lowerRustMutexes(mod, traceTransform, /*skipCryptoOverrides=*/false)) {
 		llvm::ModulePassManager postMutexDce;
 		postMutexDce.addPass(llvm::GlobalDCEPass());
 		postMutexDce.run(mod, mam);

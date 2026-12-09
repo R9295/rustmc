@@ -106,6 +106,7 @@ typedef struct {
 	void *arg;
 	uint64_t alloca_depth;
 	int saved_errno;
+	uint32_t noop_thread_depth;
 } GuestFiber;
 
 static __attribute__((naked, noinline)) void
@@ -211,6 +212,7 @@ static void init_guest_fiber(int32_t tid, void *start_fn, void *arg)
 	f->arg = arg;
 	f->alloca_depth = 0;
 	f->saved_errno = 0;
+	f->noop_thread_depth = 0;
 
 	if (g_tls_template && g_tls_stride > 0) {
 		uint8_t *dst = (uint8_t *)(g_tls_base + (uintptr_t)tid * g_tls_stride);
@@ -445,8 +447,8 @@ uint64_t __genmc_rt_cmpxchg(void *ptr, uint64_t cmp_val, uint64_t new_val, uint3
 	}
 }
 
-uint64_t __genmc_rt_atomicrmw(void *ptr, uint64_t val, uint32_t size, int op, int ord, int atype,
-			      uint32_t loc_id)
+uint64_t __genmc_rt_atomicrmw_attr(void *ptr, uint64_t val, uint32_t size, int op, int ord,
+				   int atype, uint32_t loc_id, uint32_t wattr)
 {
 	GenMCAtomicRMWReq req;
 	req.ptr = (uintptr_t)ptr;
@@ -456,7 +458,7 @@ uint64_t __genmc_rt_atomicrmw(void *ptr, uint64_t val, uint32_t size, int op, in
 	req.ord = ord;
 	req.atype = atype;
 	req.loc_id = loc_id;
-	req._pad = 0;
+	req.wattr = wattr;
 
 	for (;;) {
 		g_mb.action = GENMC_ACT_CONTINUE;
@@ -470,6 +472,33 @@ uint64_t __genmc_rt_atomicrmw(void *ptr, uint64_t val, uint32_t size, int op, in
 		guest_switch_from_mailbox();
 		if (act == GENMC_ACT_SWITCH_RETURN)
 			return saved;
+	}
+}
+
+uint64_t __genmc_rt_atomicrmw(void *ptr, uint64_t val, uint32_t size, int op, int ord, int atype,
+			      uint32_t loc_id)
+{
+	return __genmc_rt_atomicrmw_attr(ptr, val, size, op, ord, atype, loc_id, 0);
+}
+
+void __genmc_rt_noop_thread_enter(void)
+{
+	if (g_active && g_cur_tid >= 0 && g_cur_tid < (int32_t)GENMC_DETHV_MAX_THREADS)
+		g_fibers[g_cur_tid].noop_thread_depth++;
+}
+
+void __genmc_rt_noop_thread_exit(void)
+{
+	if (g_active && g_cur_tid >= 0 && g_cur_tid < (int32_t)GENMC_DETHV_MAX_THREADS &&
+	    g_fibers[g_cur_tid].noop_thread_depth > 0)
+		g_fibers[g_cur_tid].noop_thread_depth--;
+}
+
+void __genmc_rt_unknown_extern(const char *sym_name)
+{
+	genmc_hc1(GENMC_HC_UNKNOWN_EXTERN, (uint64_t)(uintptr_t)sym_name);
+	genmc_hc1(DETHV_HC_DONE, 1);
+	for (;;) {
 	}
 }
 
@@ -799,6 +828,8 @@ void _ZdlPv(void *ptr)
 /* Threads */
 int32_t __VERIFIER_thread_create(void *attr, void *fn, void *arg)
 {
+	if (g_active && g_fibers[g_cur_tid].noop_thread_depth > 0)
+		return GENMC_NOOP_THREAD_TID;
 	g_mb.action = GENMC_ACT_CONTINUE;
 	uint64_t r = genmc_hc4(GENMC_HC_THREAD_CREATE, (uint64_t)(uintptr_t)attr,
 			       (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)arg, (uint64_t)-1LL);
@@ -814,6 +845,8 @@ int32_t __VERIFIER_thread_create(void *attr, void *fn, void *arg)
 
 int32_t __VERIFIER_thread_create_symmetric(void *attr, void *fn, void *arg, int32_t symm)
 {
+	if (g_active && g_fibers[g_cur_tid].noop_thread_depth > 0)
+		return GENMC_NOOP_THREAD_TID;
 	g_mb.action = GENMC_ACT_CONTINUE;
 	uint64_t r = genmc_hc4(GENMC_HC_THREAD_CREATE, (uint64_t)(uintptr_t)attr,
 			       (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)arg, (uint64_t)symm);
@@ -829,6 +862,8 @@ int32_t __VERIFIER_thread_create_symmetric(void *attr, void *fn, void *arg, int3
 
 void *__VERIFIER_thread_join(int64_t tid)
 {
+	if ((int32_t)(uint32_t)tid == GENMC_NOOP_THREAD_TID)
+		return NULL;
 	for (;;) {
 		g_mb.action = GENMC_ACT_CONTINUE;
 		uint64_t r = genmc_hc1(GENMC_HC_THREAD_JOIN, (uint64_t)tid);
@@ -1005,6 +1040,236 @@ void __VERIFIER_hazptr_retire(void *ptr)
 	genmc_hc3(GENMC_HC_HAZPTR_OP, GENMC_HAZPTR_RETIRE, (uint64_t)(uintptr_t)ptr, 0);
 }
 
+/* Exact native Ring-3 pure-compute crypto & GF(256) intrinsics */
+static inline uint32_t guest_rotr32(uint32_t x, unsigned n)
+{
+	return (x >> n) | (x << (32 - n));
+}
+
+void __VERIFIER_sha256_compress(void *state_ptr, const void *blocks_ptr, uint64_t num_blocks)
+{
+	static const uint32_t K[64] = {
+		0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+		0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+		0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+		0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+		0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+		0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+		0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+		0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+		0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+		0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+		0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+	};
+	if (num_blocks == 0)
+		return;
+	uint32_t state[8];
+	__genmc_rt_load_bytes(state_ptr, state, 32, 0, 0, 0);
+	const uint8_t *base = (const uint8_t *)blocks_ptr;
+	for (uint64_t b = 0; b < num_blocks; ++b) {
+		uint8_t blk[64];
+		__genmc_rt_load_bytes((void *)(base + b * 64), blk, 64, 0, 0, 0);
+		uint32_t w[64];
+		for (size_t i = 0; i < 16; ++i) {
+			w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+			       ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+		}
+		for (size_t i = 16; i < 64; ++i) {
+			uint32_t s0 = guest_rotr32(w[i - 15], 7) ^ guest_rotr32(w[i - 15], 18) ^
+				      (w[i - 15] >> 3);
+			uint32_t s1 = guest_rotr32(w[i - 2], 17) ^ guest_rotr32(w[i - 2], 19) ^
+				      (w[i - 2] >> 10);
+			w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+		}
+		uint32_t a = state[0], b0 = state[1], c = state[2], d = state[3];
+		uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+		for (size_t i = 0; i < 64; ++i) {
+			uint32_t S1 = guest_rotr32(e, 6) ^ guest_rotr32(e, 11) ^
+				      guest_rotr32(e, 25);
+			uint32_t ch = (e & f) ^ ((~e) & g);
+			uint32_t temp1 = h + S1 + ch + K[i] + w[i];
+			uint32_t S0 = guest_rotr32(a, 2) ^ guest_rotr32(a, 13) ^
+				      guest_rotr32(a, 22);
+			uint32_t maj = (a & b0) ^ (a & c) ^ (b0 & c);
+			uint32_t temp2 = S0 + maj;
+			h = g; g = f; f = e; e = d + temp1;
+			d = c; c = b0; b0 = a; a = temp1 + temp2;
+		}
+		state[0] += a; state[1] += b0; state[2] += c; state[3] += d;
+		state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+	}
+	__genmc_rt_store_bytes(state_ptr, state, 32, 0, 0);
+}
+
+static void guest_blake3_g(uint32_t state[16], size_t a, size_t b, size_t c, size_t d,
+			   uint32_t mx, uint32_t my)
+{
+	state[a] = state[a] + state[b] + mx;
+	state[d] = guest_rotr32(state[d] ^ state[a], 16);
+	state[c] = state[c] + state[d];
+	state[b] = guest_rotr32(state[b] ^ state[c], 12);
+	state[a] = state[a] + state[b] + my;
+	state[d] = guest_rotr32(state[d] ^ state[a], 8);
+	state[c] = state[c] + state[d];
+	state[b] = guest_rotr32(state[b] ^ state[c], 7);
+}
+
+static void guest_blake3_compress_pre(uint32_t state[16], const uint32_t cv[8],
+				      const uint8_t block[64], uint8_t block_len, uint64_t counter,
+				      uint8_t flags)
+{
+	static const uint32_t IV[8] = {
+		0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+		0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+	};
+	static const uint8_t MSG_SCHEDULE[7][16] = {
+		{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+		{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+		{3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+		{10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+		{12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+		{9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+		{11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+	};
+	uint32_t m[16];
+	for (size_t i = 0; i < 16; ++i) {
+		m[i] = (uint32_t)block[i * 4] | ((uint32_t)block[i * 4 + 1] << 8) |
+		       ((uint32_t)block[i * 4 + 2] << 16) | ((uint32_t)block[i * 4 + 3] << 24);
+	}
+	for (size_t i = 0; i < 8; ++i)
+		state[i] = cv[i];
+	state[8] = IV[0]; state[9] = IV[1]; state[10] = IV[2]; state[11] = IV[3];
+	state[12] = (uint32_t)counter;
+	state[13] = (uint32_t)(counter >> 32);
+	state[14] = (uint32_t)block_len;
+	state[15] = (uint32_t)flags;
+	for (size_t r = 0; r < 7; ++r) {
+		const uint8_t *s = MSG_SCHEDULE[r];
+		guest_blake3_g(state, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+		guest_blake3_g(state, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+		guest_blake3_g(state, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+		guest_blake3_g(state, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+		guest_blake3_g(state, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+		guest_blake3_g(state, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+		guest_blake3_g(state, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+		guest_blake3_g(state, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+	}
+}
+
+void __VERIFIER_blake3_compress_in_place(void *cv_ptr, const void *block_ptr, uint8_t block_len,
+					 uint64_t counter, uint8_t flags)
+{
+	uint32_t cv[8];
+	uint8_t blk[64];
+	__genmc_rt_load_bytes(cv_ptr, cv, 32, 0, 0, 0);
+	__genmc_rt_load_bytes((void *)block_ptr, blk, 64, 0, 0, 0);
+	uint32_t state[16];
+	guest_blake3_compress_pre(state, cv, blk, block_len, counter, flags);
+	for (size_t i = 0; i < 8; ++i)
+		cv[i] = state[i] ^ state[i + 8];
+	__genmc_rt_store_bytes(cv_ptr, cv, 32, 0, 0);
+}
+
+void __VERIFIER_blake3_compress_xof(void *out_ptr, const void *cv_ptr, const void *block_ptr,
+				    uint8_t block_len, uint64_t counter, uint8_t flags)
+{
+	uint32_t cv[8];
+	uint8_t blk[64];
+	__genmc_rt_load_bytes((void *)cv_ptr, cv, 32, 0, 0, 0);
+	__genmc_rt_load_bytes((void *)block_ptr, blk, 64, 0, 0, 0);
+	uint32_t state[16];
+	guest_blake3_compress_pre(state, cv, blk, block_len, counter, flags);
+	for (size_t i = 0; i < 8; ++i) {
+		state[i] ^= state[i + 8];
+		state[i + 8] ^= cv[i];
+	}
+	uint8_t out[64];
+	for (size_t i = 0; i < 16; ++i) {
+		out[i * 4] = (uint8_t)(state[i] & 0xFFu);
+		out[i * 4 + 1] = (uint8_t)((state[i] >> 8) & 0xFFu);
+		out[i * 4 + 2] = (uint8_t)((state[i] >> 16) & 0xFFu);
+		out[i * 4 + 3] = (uint8_t)((state[i] >> 24) & 0xFFu);
+	}
+	__genmc_rt_store_bytes(out_ptr, out, 64, 0, 0);
+}
+
+static uint8_t g_gf256_table[256][256];
+static int g_gf256_ready = 0;
+
+static void init_gf256_table(void)
+{
+	if (g_gf256_ready)
+		return;
+	uint8_t log_t[256] = {0};
+	uint8_t exp_t[510] = {0};
+	unsigned b = 1;
+	for (unsigned l = 0; l < 255; ++l) {
+		log_t[b] = (uint8_t)l;
+		b <<= 1;
+		if (b >= 256)
+			b = (b - 256) ^ 29u;
+	}
+	for (unsigned i = 1; i < 256; ++i) {
+		unsigned l = log_t[i];
+		exp_t[l] = (uint8_t)i;
+		exp_t[l + 255] = (uint8_t)i;
+	}
+	for (unsigned a = 0; a < 256; ++a) {
+		for (unsigned c = 0; c < 256; ++c) {
+			g_gf256_table[a][c] = (a == 0 || c == 0)
+						      ? 0
+						      : exp_t[(unsigned)log_t[a] +
+							      (unsigned)log_t[c]];
+		}
+	}
+	g_gf256_ready = 1;
+}
+
+void __VERIFIER_gf256_mul_slice(uint8_t coeff, const void *in_ptr, uint64_t in_len, void *out_ptr,
+				uint64_t out_len)
+{
+	(void)out_len;
+	if (in_len == 0)
+		return;
+	uint8_t s_in[2048], s_out[2048];
+	uint8_t *out_buf = (in_len <= sizeof(s_out)) ? s_out : (uint8_t *)malloc(in_len);
+	if (coeff == 0) {
+		memset(out_buf, 0, in_len);
+	} else {
+		uint8_t *in_buf = (in_len <= sizeof(s_in)) ? s_in : (uint8_t *)malloc(in_len);
+		__genmc_rt_load_bytes((void *)in_ptr, in_buf, in_len, 0, 0, 0);
+		const uint8_t *row = g_gf256_table[coeff];
+		for (uint64_t i = 0; i < in_len; ++i)
+			out_buf[i] = row[in_buf[i]];
+		if (in_buf != s_in)
+			free(in_buf);
+	}
+	__genmc_rt_store_bytes(out_ptr, out_buf, in_len, 0, 0);
+	if (out_buf != s_out)
+		free(out_buf);
+}
+
+void __VERIFIER_gf256_mul_slice_xor(uint8_t coeff, const void *in_ptr, uint64_t in_len,
+				    void *out_ptr, uint64_t out_len)
+{
+	(void)out_len;
+	if (in_len == 0 || coeff == 0)
+		return;
+	uint8_t s_in[2048], s_out[2048];
+	uint8_t *in_buf = (in_len <= sizeof(s_in)) ? s_in : (uint8_t *)malloc(in_len);
+	uint8_t *out_buf = (in_len <= sizeof(s_out)) ? s_out : (uint8_t *)malloc(in_len);
+	__genmc_rt_load_bytes((void *)in_ptr, in_buf, in_len, 0, 0, 0);
+	__genmc_rt_load_bytes(out_ptr, out_buf, in_len, 0, 0, 0);
+	const uint8_t *row = g_gf256_table[coeff];
+	for (uint64_t i = 0; i < in_len; ++i)
+		out_buf[i] ^= row[in_buf[i]];
+	__genmc_rt_store_bytes(out_ptr, out_buf, in_len, 0, 0);
+	if (in_buf != s_in)
+		free(in_buf);
+	if (out_buf != s_out)
+		free(out_buf);
+}
+
 /* Weak stub for Rust personality symbol (unreachable under -C panic=abort) */
 __attribute__((weak)) int rust_eh_personality(void) { return 0; }
 
@@ -1068,6 +1333,7 @@ int main(void)
 	g_tls_end = g_tls_base + tls_sz;
 	g_errno_addr = (uintptr_t)&errno;
 	g_environ_addr = (uintptr_t)&environ;
+	init_gf256_table();
 
 	/* Build TLS initializer template & sorted .rodata range table */
 	g_tls_template = (uint8_t *)calloc(1, g_tls_stride);

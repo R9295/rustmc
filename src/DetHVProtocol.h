@@ -46,6 +46,10 @@
 #define GENMC_HC_HAZPTR_OP        0x44455430ULL
 #define GENMC_HC_RUST_PANIC       0x44455431ULL
 #define GENMC_HC_ABORT            0x44455432ULL
+#define GENMC_HC_UNKNOWN_EXTERN   0x44455433ULL
+
+/* Sentinel TID returned for threads suppressed by --noop-threads */
+#define GENMC_NOOP_THREAD_TID     0x7FFF0000
 
 /* Hazard pointer sub-ops for GENMC_HC_HAZPTR_OP */
 #define GENMC_HAZPTR_ALLOC   0
@@ -122,7 +126,7 @@ typedef struct {
 	int32_t  ord;
 	int32_t  atype;
 	uint32_t loc_id;
-	uint32_t _pad;
+	uint32_t wattr;
 } GenMCAtomicRMWReq;
 
 /* Matches NativeGlobalDesc / NativeFuncDesc emitted by NativeInstrumentPass */

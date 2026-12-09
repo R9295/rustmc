@@ -5,6 +5,7 @@
 #include "DetHVExecutionEngine.hpp"
 #include "Config.hpp"
 #include "Error.hpp"
+#include "EventAttr.hpp"
 #include "EventLabel.hpp"
 #include "GenMCDriver.hpp"
 #include "SAddrAllocator.hpp"
@@ -37,6 +38,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <limits>
 #include <mutex>
@@ -246,7 +248,8 @@ DetHVCompiledModule::~DetHVCompiledModule()
 
 std::shared_ptr<DetHVCompiledModule>
 DetHVCompiledModule::compile(std::unique_ptr<Module> M, std::unique_ptr<LLVMContext> /*Ctx*/,
-			     const std::vector<std::string> &entryFuns)
+			     const std::vector<std::string> &entryFuns,
+			     const std::vector<std::string> &noopThreads)
 {
 	ensureDetHVTargetInitialized();
 	auto out = std::make_shared<DetHVCompiledModule>();
@@ -267,9 +270,34 @@ DetHVCompiledModule::compile(std::unique_ptr<Module> M, std::unique_ptr<LLVMCont
 	runDetHVPerTestDCE(*M, entryFuns);
 	logT("after runDetHVPerTestDCE");
 
-	out->meta = instrumentModuleForNative(*M, entryFuns, /*forDetHV=*/true);
+	out->meta = instrumentModuleForNative(*M, entryFuns, /*forDetHV=*/true, noopThreads);
 	llvm::StripDebugInfo(*M);
 	logT("after instrumentModuleForNative+StripDebugInfo");
+
+	/* Collect declared-but-unlinked external C functions (e.g., cold precompile
+	 * vtables in large crates) so guest ELF linking succeeds and only fails via
+	 * GENMC_HC_UNKNOWN_EXTERN if an unlinked extern is actually invoked at runtime. */
+	std::vector<std::string> unknownExterns;
+	for (const auto &F : *M) {
+		if (!F.isDeclaration() || F.isIntrinsic() || F.hasExternalWeakLinkage())
+			continue;
+		if (F.use_empty())
+			continue;
+		std::string name = F.getName().str();
+		if (name.empty() || name.starts_with("__") || name == "rust_eh_personality" ||
+		    name == "_Znwm" || name == "_ZdlPv" || name == "atexit" ||
+		    name == "at_quick_exit" || name == "pthread_atfork" ||
+		    name.starts_with("_Unwind_"))
+			continue;
+		bool validSym = std::all_of(name.begin(), name.end(), [](unsigned char c) {
+			return std::isalnum(c) || c == '_' || c == '.' || c == '$';
+		});
+		if (!validSym)
+			continue;
+		if (::dlsym(RTLD_DEFAULT, name.c_str()) != nullptr)
+			continue;
+		unknownExterns.push_back(std::move(name));
+	}
 
 	Triple triple(sys::getDefaultTargetTriple());
 	std::string errStr;
@@ -290,6 +318,7 @@ DetHVCompiledModule::compile(std::unique_ptr<Module> M, std::unique_ptr<LLVMCont
 		"/tmp/rustmc_dethv_" + std::to_string(::getpid()) + "_" + std::to_string(seq);
 	std::string modObjPath = prefix + "_mod.o";
 	std::string rtObjPath = prefix + "_rt.o";
+	std::string stubAsmPath = prefix + "_stubs.s";
 	out->elfPath = prefix + ".elf";
 
 	{
@@ -310,13 +339,43 @@ DetHVCompiledModule::compile(std::unique_ptr<Module> M, std::unique_ptr<LLVMCont
 	ERROR_ON(!writeAllBytes(rtObjPath, genmc_dethv_guest_rt_o, genmc_dethv_guest_rt_o_len),
 		 "DetHVCompiledModule: failed to write embedded guest runtime object!\n");
 
+	bool hasStubs = !unknownExterns.empty();
+	if (hasStubs) {
+		std::string asmSrc;
+		asmSrc += ".section .rodata\n";
+		for (size_t i = 0; i < unknownExterns.size(); ++i) {
+			asmSrc += ".Lgenmc_unk_str_" + std::to_string(i) + ":\n";
+			asmSrc += "  .asciz \"" + unknownExterns[i] + "\"\n";
+		}
+		asmSrc += ".text\n";
+		for (size_t i = 0; i < unknownExterns.size(); ++i) {
+			const auto &sym = unknownExterns[i];
+			asmSrc += ".weak " + sym + "\n";
+			asmSrc += ".type " + sym + ", @function\n";
+			asmSrc += sym + ":\n";
+			asmSrc += "  leaq .Lgenmc_unk_str_" + std::to_string(i) + "(%rip), %rdi\n";
+			asmSrc += "  jmp __genmc_rt_unknown_extern\n";
+		}
+		asmSrc += ".section .note.GNU-stack,\"\",@progbits\n";
+		ERROR_ON(!writeAllBytes(stubAsmPath,
+					reinterpret_cast<const uint8_t *>(asmSrc.data()),
+					asmSrc.size()),
+			 "DetHVCompiledModule: failed to write unknown-extern stubs!\n");
+	}
+
 	std::vector<std::string> linkArgs = {
 		CLANGPATH, "-no-pie", "-O0", modObjPath, rtObjPath, "-lm", "-lpthread", "-ldl",
-		"-o",      out->elfPath,
 	};
+	if (hasStubs)
+		linkArgs.push_back(stubAsmPath);
+	linkArgs.push_back("-o");
+	linkArgs.push_back(out->elfPath);
+
 	int rc = runLinker(linkArgs);
 	::unlink(modObjPath.c_str());
 	::unlink(rtObjPath.c_str());
+	if (hasStubs)
+		::unlink(stubAsmPath.c_str());
 	ERROR_ON(rc != 0, "DetHVCompiledModule: failed to link guest ELF binary!\n");
 	logT("after link guest ELF");
 
@@ -358,7 +417,8 @@ DetHVExecutionEngine::DetHVExecutionEngine(std::unique_ptr<Module> M,
 		auto jitCtx = std::make_unique<LLVMContext>();
 		auto jitMod = LLVMModule::cloneModule(M, jitCtx);
 		compiled = DetHVCompiledModule::compile(std::move(jitMod), std::move(jitCtx),
-							{userConf->programEntryFun});
+							{userConf->programEntryFun},
+							userConf->noopThreads);
 	}
 
 	testIdx = compiled->meta.entryIndexMap.at(userConf->programEntryFun);
@@ -1217,6 +1277,7 @@ uint64_t DetHVExecutionEngine::hcAtomicRMW(uint64_t reqVaddr, bool *stopVm)
 
 	auto ord = static_cast<AtomicOrdering>(req.ord);
 	auto atype = static_cast<AType>(req.atype);
+	auto wattr = static_cast<WriteAttr>(req.wattr);
 	bool isStatic = false;
 	size_t staticIdx = 0;
 	SAddr saddr = ptrToSAddr(req.ptr, &isStatic, &staticIdx);
@@ -1226,7 +1287,7 @@ uint64_t DetHVExecutionEngine::hcAtomicRMW(uint64_t reqVaddr, bool *stopVm)
 	threads[curTid].atLoad = false;
 	incPos(req.loc_id);
 	auto ret = driver->handleLoad(FaiReadLabel::create(
-		currPos(), ord, saddr, ASize(req.size), atype, op, SVal(val)));
+		currPos(), ord, saddr, ASize(req.size), atype, op, SVal(val), wattr));
 	if (!ret.has_value()) {
 		decPos();
 		if (!driver->scheduleNext()) {
@@ -1244,7 +1305,7 @@ uint64_t DetHVExecutionEngine::hcAtomicRMW(uint64_t reqVaddr, bool *stopVm)
 	if (!threads[curTid].blocked && !driver->isHalting() && !driver->isMoot()) {
 		incPos(req.loc_id);
 		driver->handleStore(FaiWriteLabel::create(currPos(), ord, saddr, ASize(req.size),
-							  atype, SVal(updated)));
+							  atype, SVal(updated), wattr));
 		if (!driver->isHalting() && !driver->isMoot())
 			mirrorGuestWrite(req.ptr, updated, req.size, isMutableStatic);
 	}
@@ -1878,6 +1939,12 @@ bool DetHVExecutionEngine::handleHypercall(dethv_vm_t * /*vm*/, uint64_t nr, uin
 				     "Program called abort()"});
 		*stopVm = true;
 		return true;
+
+	case GENMC_HC_UNKNOWN_EXTERN: {
+		std::string sym = readGuestCString(vm, a1, 512);
+		ERROR("Tried to execute an unknown external function: " +
+		      (sym.empty() ? "<unresolved dethv extern>" : sym) + "\n");
+	}
 
 	default:
 		return false;
